@@ -1,11 +1,14 @@
 """Tests for the exact 19-link Auto-Batch CSV Exporter (persistence across restarts, dedup, Excel safety)."""
 
 import csv
+import json
+import zipfile
 from pathlib import Path
 
 from patroli.config import Settings
-from patroli.exporter import BatchCSVExporter
+from patroli.exporter import BatchCSVExporter, merge_and_deduplicate_exports
 from patroli.models import Category, DetectionResult, DetectionSignal, ISPStatus, ReviewStatus, Verdict
+from patroli.security import belongs_to_partition, parse_partition_spec
 from patroli.storage import PatroliStorage
 
 
@@ -112,3 +115,96 @@ def test_auto_csv_triggers_exactly_every_19_verified_links(tmp_path: Path) -> No
     assert batch1_urls.isdisjoint(batch2_urls)
     assert "https://slot-test-999.xyz/" not in batch2_urls
     storage2.close()
+
+
+def test_auto_zip_every_50_csvs_drive_sync_and_dedup(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "colab_runtime"
+    drive_dir = tmp_path / "google_drive"
+    settings = Settings(
+        data_dir=runtime_dir,
+        drive_sync_dir=drive_dir,
+        worker_name="colab",
+        auto_csv_batch_size=2,
+        auto_zip_every_csv=50,
+        remove_csv_after_zip=True,
+    )
+    storage = PatroliStorage(settings.db_path)
+    exporter = BatchCSVExporter(settings, storage)
+
+    # Insert 98 links -> 49 CSV batches -> should NOT trigger ZIP yet
+    for i in range(1, 99):
+        _insert_verified(storage, i)
+    batches, zips = exporter.check_export_and_archive()
+    assert len(batches) == 49
+    assert len(zips) == 0
+    assert storage.count_unzipped_csv_batches() == 49
+
+    # 2 more links (total 100 -> 50th CSV batch) -> MUST auto-create ZIP #1 with exactly 50 CSVs!
+    _insert_verified(storage, 99)
+    _insert_verified(storage, 100)
+    batches2, zips2 = exporter.check_export_and_archive()
+    assert len(batches2) == 1
+    assert len(zips2) == 1
+    z1 = zips2[0]
+    assert z1.zip_no == 1
+    assert z1.csv_count == 50
+    assert z1.total_links == 100
+    assert storage.count_unzipped_csv_batches() == 0
+
+    # Verify ZIP exists in both local runtime AND mirrored Google Drive zips folder with 50 CSV files inside
+    drive_zip = drive_dir / "zips" / z1.filename
+    assert Path(z1.file_path).exists()
+    assert drive_zip.exists()
+    with zipfile.ZipFile(drive_zip, "r") as zf:
+        names = zf.namelist()
+        assert len(names) == 50
+        assert all(n.startswith("colab_batch_") and n.endswith(".csv") for n in names)
+
+    # Loose CSVs cleaned up because remove_csv_after_zip=True
+    assert list((drive_dir / "csv" / "colab").glob("*.csv")) == []
+
+    # Verify WAL-safe SQLite checkpoint backup to Drive works
+    backup_path = exporter.sync_db_checkpoint_to_drive()
+    assert backup_path is not None and backup_path.exists()
+    storage.close()
+
+    # Verify another machine (Local) importing dedup from Drive marks all 100 Colab URLs as seen
+    local_settings = Settings(data_dir=tmp_path / "local_runtime", worker_name="local")
+    local_storage = PatroliStorage(local_settings.db_path)
+    local_exporter = BatchCSVExporter(local_settings, local_storage)
+    imported_count = local_exporter.import_dedup_from_directory(drive_dir)
+    assert imported_count == 100
+    assert local_storage.is_url_seen("https://slot-test-1.xyz/") is True
+    assert local_storage.is_url_seen("https://slot-test-100.xyz/") is True
+    local_storage.close()
+
+    # Verify cross-machine master merge & deduplication (feeding duplicate zip + csv directories)
+    master_csv = tmp_path / "master.csv"
+    uniq, dups = merge_and_deduplicate_exports([drive_dir / "zips", runtime_dir / "exports" / "zips"], master_csv)
+    assert uniq == 100
+    assert dups == 100
+
+
+def test_deterministic_partitioning_zero_overlap() -> None:
+    assert parse_partition_spec("0/2") == (0, 2)
+    assert parse_partition_spec("1/2") == (1, 2)
+
+    domains = [f"slot-domain-{i}.xyz" for i in range(1000)]
+    p0 = {d for d in domains if belongs_to_partition(d, 0, 2)}
+    p1 = {d for d in domains if belongs_to_partition(d, 1, 2)}
+
+    # Mathematically 0% overlap and 100% coverage!
+    assert p0.isdisjoint(p1)
+    assert len(p0 | p1) == 1000
+    assert 420 <= len(p0) <= 580
+
+    # Subdomains of the same registered domain always map to the same worker
+    assert belongs_to_partition("a.slot88test.xyz", 0, 2) == belongs_to_partition("b.slot88test.xyz", 0, 2)
+
+
+def test_colab_notebook_is_valid_ipynb() -> None:
+    nb_path = Path(__file__).resolve().parent.parent / "Patroli_Crawler_Colab.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert len(nb["cells"]) >= 5

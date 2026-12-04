@@ -24,7 +24,7 @@ from cryptography.x509.oid import ExtensionOID, NameOID
 from patroli.config import Settings
 from patroli.detector import prefilter_domain_for_ct
 from patroli.models import CrawlTask
-from patroli.security import is_valid_hostname, normalize_url
+from patroli.security import belongs_to_partition, is_valid_hostname, normalize_url
 from patroli.storage import PatroliStorage
 
 logger = logging.getLogger("patroli.ct_poller")
@@ -419,8 +419,12 @@ class DirectCTLogPoller:
 
     async def _enqueue_parsed_domains(self, entries_domains: list[list[str]]) -> int:
         matched = 0
+        p_idx = self.settings.partition_index
+        p_tot = self.settings.partition_total
         for domains in entries_domains:
             for domain in domains:
+                if p_tot > 1 and not belongs_to_partition(domain, p_idx, p_tot):
+                    continue
                 pre = prefilter_domain_for_ct(domain)
                 if not pre.should_crawl:
                     continue
@@ -522,10 +526,16 @@ class DirectCTLogPoller:
     # Continuous Backward Historical Sweep (keeps Stage 1 saturated!)
     # ------------------------------------------------------------------
     async def _sweep_static_ct_history(self, log_info: dict[str, Any]) -> None:
-        """Sweeps backwards through recent Static CT tiles whenever Stage 1 queue is hungry."""
+        """Sweeps backwards through recent Static CT tiles whenever Stage 1 queue is hungry.
+
+        When running multi-machine partitions (e.g. Local 0/2 and Colab 1/2), each worker
+        only fetches tiles where `tile_idx % partition_total == partition_index` for 0% overlap.
+        """
         assert self._client is not None
         log_url = log_info["url"]
-        cursor_key = f"sweep::{log_url}"
+        p_idx = self.settings.partition_index
+        p_tot = max(1, self.settings.partition_total)
+        cursor_key = f"sweep::{p_idx}/{p_tot}::{log_url}"
         tree_size = log_info.get("tree_size") or await self._fetch_tree_size(log_info)
         if not tree_size:
             return
@@ -533,17 +543,18 @@ class DirectCTLogPoller:
         total_full_tiles = tree_size // TILE_WIDTH
         backfill_tiles = max(1, self.settings.ct_backfill_entries // TILE_WIDTH)
         saved_sweep = self.storage.get_ct_cursor(cursor_key)
-        # Start just behind the live backfill window so there's zero overlap
-        sweep_tile = saved_sweep if (saved_sweep is not None and saved_sweep > 0) else max(0, total_full_tiles - backfill_tiles - 1)
+        raw_start = saved_sweep if (saved_sweep is not None and saved_sweep > 0) else max(0, total_full_tiles - backfill_tiles - 1)
+        # Align start tile to this worker's partition shard
+        sweep_tile = raw_start - ((raw_start - p_idx) % p_tot)
 
-        while not self._stop_event.is_set() and sweep_tile > 0:
+        while not self._stop_event.is_set() and sweep_tile >= 0:
             try:
                 if self.queue_size_cb() >= self.settings.ct_sweep_queue_threshold:
                     await asyncio.sleep(1.0)
                     continue
 
-                # Pull 3 historical tiles backwards in parallel (~768 certs per step)
-                batch_tiles = [t for t in range(sweep_tile, max(-1, sweep_tile - 3), -1) if t >= 0]
+                # Pull 3 shard-aligned historical tiles backwards in parallel (~768 certs per step)
+                batch_tiles = [sweep_tile - (k * p_tot) for k in range(3) if (sweep_tile - (k * p_tot)) >= 0]
                 if not batch_tiles:
                     break
 
@@ -562,8 +573,8 @@ class DirectCTLogPoller:
                         total_entries += len(entries_domains)
                         total_matched += matched
 
-                sweep_tile = max(0, batch_tiles[-1] - 1)
-                self.storage.set_ct_cursor(cursor_key, sweep_tile, total_full_tiles)
+                sweep_tile = batch_tiles[-1] - p_tot
+                self.storage.set_ct_cursor(cursor_key, max(0, sweep_tile), total_full_tiles)
                 if total_entries:
                     self.storage.increment_metric("ct_entries_processed", total_entries)
                 if total_matched:

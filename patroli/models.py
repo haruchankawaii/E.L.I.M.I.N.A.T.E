@@ -162,6 +162,7 @@ class BatchExportRecord:
     file_path: str
     item_count: int
     created_at_utc: str
+    zip_archive_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,5 +171,28 @@ class BatchExportRecord:
             "filename": self.filename,
             "file_path": self.file_path,
             "item_count": self.item_count,
+            "created_at_utc": self.created_at_utc,
+            "zip_archive_id": self.zip_archive_id,
+        }
+
+
+@dataclass
+class ZipArchiveRecord:
+    id: int
+    zip_no: int
+    filename: str
+    file_path: str
+    csv_count: int
+    total_links: int
+    created_at_utc: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "zip_no": self.zip_no,
+            "filename": self.filename,
+            "file_path": self.file_path,
+            "csv_count": self.csv_count,
+            "total_links": self.total_links,
             "created_at_utc": self.created_at_utc,
         }

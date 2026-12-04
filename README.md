@@ -1,5 +1,7 @@
 # Patroli Crawler (`E.L.I.M.I.N.A.T.E` — Branch `patroli-crawler`)
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/Patroli_Crawler_Colab.ipynb)
+
 **Patroli Crawler** adalah *high-throughput hybrid active crawler* dan *strict multi-signal validator* berbasis Python untuk menemukan, memverifikasi, dan mendokumentasikan situs **judi online (judol)**, **halaman sisipan/deface `.go.id`/`.ac.id`**, serta **phishing/penipuan konteks Indonesia** secara langsung dari internet — **tanpa mengambil daftar blocklist statis dari sumber terbuka**.
 
 > [!NOTE]
@@ -24,8 +26,11 @@
    - Mendukung plugin opsional **Vision/LLM Verifier** (**Gemini API** atau **Ollama** lokal, default mati).
 5. **Dual-DNS Indonesia (`ACTIVE_UNBLOCKED` vs `BLOCKED_BY_ISP`):**
    - Meng-crawl isi asli lewat **DNS-over-HTTPS (DoH)** sambil membandingkannya dengan DNS lokal ISP sehingga tiap temuan otomatis dilabeli apakah **masih lolos blokir** atau **sudah diblokir ISP**.
-6. **Auto-Convert CSV Setiap 19 Link Tervalidasi:**
-   - Setiap kali terkumpul **19 link `VERIFIED_ILLEGAL` baru** (persisten lintas restart, tanpa duplikat antar batch), sistem otomatis menulis file CSV atomik berformat **UTF-8 BOM** (rapi dibuka di Excel & aman dari *formula injection*) di `data/exports/ilegal_batch_XXXX_19links_*.csv`.
+6. **Auto-Convert CSV Setiap 19 Link + Auto-ZIP Setiap 50 File CSV:**
+   - Setiap kali terkumpul **19 link `VERIFIED_ILLEGAL` baru** (persisten lintas restart, tanpa duplikat antar batch), sistem otomatis menulis file CSV atomik berformat **UTF-8 BOM** (rapi dibuka di Excel & aman dari *formula injection*) di `data/exports/{worker}_batch_XXXX_19links_*.csv`.
+   - Setiap kali terkumpul **50 file CSV** (= **950 link tervalidasi**), sistem otomatis membungkusnya menjadi 1 file arsip terkompresi `.zip` di `data/exports/zips/{worker}_archive_XXXX_50csv_950links_*.zip` (dan otomatis di-mirror ke Google Drive jika `--drive-sync-dir` aktif).
+7. **Anti-Duplikat Multi-Mesin (PC Lokal + Google Colab Paralel):**
+   - Mendukung **Deterministic Hash Partitioning (`--partition 0/2` di Lokal, `--partition 1/2` di Colab)** + sharding tile CT Log genap/ganjil sehingga **0% overlap** tanpa butuh server koordinasi, dilengkapi **Shared Dedup Import (`--dedup-dir`)** dan perintah `patroli merge-exports`.
 
 ---
 
@@ -217,6 +222,41 @@ PATROLI_VISION_PROVIDER=ollama
 PATROLI_OLLAMA_BASE_URL=http://127.0.0.1:11434
 PATROLI_OLLAMA_MODEL=llava
 ```
+
+---
+
+## Menjalankan di Google Colab (Auto-Drive Sync + Auto-ZIP 50 CSV + Anti-Duplikat dengan Lokal)
+
+Klik tombol **Open In Colab** di bagian paling atas README ini (atau buka langsung [Patroli_Crawler_Colab.ipynb](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/Patroli_Crawler_Colab.ipynb)):
+
+1. **Jalankan Cell 1:** Mount Google Drive (hasil otomatis disimpan ke `/content/drive/MyDrive/PatroliCrawler/csv/` dan `/content/drive/MyDrive/PatroliCrawler/zips/`).
+2. **Jalankan Cell 2:** Otomatis mengunduh branch `patroli-crawler` dan menginstal dependency dalam ~15 detik.
+3. **Jalankan Cell 3:** Memulihkan checkpoint DB sebelumnya dari Drive ke SSD lokal Colab (aman dari korup FUSE Google Drive), mengimpor dedup dari semua CSV/ZIP yang sudah ada di Drive, lalu mulai crawling 200 worker paralel!
+   - Setiap **19 link ilegal tervalidasi** → otomatis bikin 1 file CSV di Google Drive.
+   - Setiap **50 file CSV (= 950 link)** → otomatis dibungkus menjadi 1 file `.zip` di `PatroliCrawler/zips/`.
+   - Setiap 60 detik → checkpoint SQLite di-backup aman ke `PatroliCrawler/state/`.
+
+### Cara Supaya PC Lokal dan Google Colab Tidak Pernah Duplikat
+
+Gunakan pembagian partisi deterministik (`--partition INDEX/TOTAL`):
+
+| Skenario | Perintah PC Lokal (Windows) | Setting di Google Colab |
+| :--- | :--- | :--- |
+| **1 Lokal + 1 Colab** | `uv run patroli run --worker-name local --partition 0/2` | `WORKER_NAME = "colab"`, `PARTITION = "1/2"` |
+| **1 Lokal + 2 Colab** | `uv run patroli run --worker-name local --partition 0/3` | Colab 1: `colab1` / `1/3` • Colab 2: `colab2` / `2/3` |
+
+- **Cara kerjanya:** setiap domain di-hash deterministik (`sha256(registered_domain) % total == index`) dan tile historis CT Log dibagi genap/ganjil. Artinya Lokal dan Colab bekerja di wilayah domain yang **100% terpisah (0% irisan)** sekaligus mempercepat akumulasi hingga **2x–3x lipat**!
+- *(Opsional)* Jika kamu memasang **Google Drive for Desktop** di PC Windows (mis. `G:\My Drive\PatroliCrawler`), kamu juga bisa menyinkronkan langsung hasil Lokal ke folder Drive yang sama:
+  ```powershell
+  uv run patroli run --worker-name local --partition 0/2 --drive-sync-dir "G:\My Drive\PatroliCrawler" --dedup-dir "G:\My Drive\PatroliCrawler"
+  ```
+- Kapan pun ingin menggabungkan semua CSV & ZIP dari Lokal + Colab menjadi 1 master CSV bebas duplikat:
+  ```powershell
+  uv run patroli merge-exports data/exports "G:\My Drive\PatroliCrawler\zips" --out master_ilegal.csv
+  ```
+
+> [!IMPORTANT]
+> **Catatan Teknis Google Colab:** Karena server Colab memakai IP datacenter Google Cloud (bukan ISP Indonesia), label `BLOCKED_BY_ISP` pada hasil Colab tidak mencerminkan blokir DNS IndiHome/Telkomsel (kecuali kamu mengisi `PROXY_URL` Indonesia). Keunggulan terbaiknya adalah mengombinasikan **Lokal (`0/2`)** untuk cek blokir ISP Indonesia + **Colab (`1/2`)** untuk kecepatan panen massal!
 
 ---
 

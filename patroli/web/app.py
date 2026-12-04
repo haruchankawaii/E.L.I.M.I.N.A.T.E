@@ -190,6 +190,36 @@ def create_app(
             raise HTTPException(status_code=404, detail="Batch file missing on disk")
         return FileResponse(full_path, media_type="text/csv; charset=utf-8", filename=safe_name)
 
+    @app.get("/api/zips")
+    async def list_zips(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        zips = engine.storage.list_zip_archives(limit=limit)
+        return {
+            "zip_every_csv": cfg.auto_zip_every_csv,
+            "pending_unzipped_csv": engine.storage.count_unzipped_csv_batches(),
+            "zips": [z.to_dict() for z in zips],
+        }
+
+    @app.post("/api/zips/flush")
+    async def flush_partial_zip() -> dict[str, Any]:
+        zrec = await asyncio.to_thread(engine.exporter.flush_partial_zip)
+        if zrec is None:
+            return {"flushed": False, "message": "Tidak ada file CSV yang menunggu di-ZIP."}
+        await engine.publish_event("zip_archive_created", zrec.to_dict())
+        return {"flushed": True, "zip": zrec.to_dict()}
+
+    @app.get("/api/zips/{filename}/download")
+    async def download_zip(filename: str) -> FileResponse:
+        safe_name = Path(filename).name
+        if safe_name != filename or not safe_name.endswith(".zip"):
+            raise HTTPException(status_code=400, detail="Invalid zip filename")
+        rec = engine.storage.get_zip_archive_by_filename(safe_name)
+        if not rec:
+            raise HTTPException(status_code=404, detail="ZIP archive not found")
+        full_path = (cfg.zips_dir / safe_name).resolve()
+        if not full_path.is_relative_to(cfg.zips_dir.resolve()) or not full_path.exists():
+            raise HTTPException(status_code=404, detail="ZIP file missing on disk")
+        return FileResponse(full_path, media_type="application/zip", filename=safe_name)
+
     @app.get("/api/export/stream")
     async def stream_export(
         fmt: str = Query(default="csv", pattern="^(csv|jsonl)$"),

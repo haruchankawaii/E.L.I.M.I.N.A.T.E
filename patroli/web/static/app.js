@@ -62,6 +62,7 @@
     $("btnStop").disabled = !running;
 
     const ctCount = (snap.active_ct_logs || []).length;
+    $("workerBadge").textContent = `Worker: ${snap.worker_name || "local"} (${snap.partition || "0/1"})`;
     $("ctBadge").textContent = `CT Logs: ${ctCount}`;
     $("queueBadge").textContent = `Queue S1: ${snap.stage1_queue_size || 0} • S2: ${snap.stage2_queue_size || 0}`;
 
@@ -70,6 +71,8 @@
     const metrics = st.metrics || {};
     const batchSize = st.auto_csv_batch_size || 19;
     const pending = st.unexported_verified_pending || 0;
+    const zipTarget = st.auto_zip_every_csv || 50;
+    const unzippedCsv = st.unzipped_csv_pending || 0;
 
     $("kpiVerified").textContent = (st.verified_illegal || 0).toLocaleString("id-ID");
     $("kpiIspSplit").textContent = `Unblocked: ${(isp.ACTIVE_UNBLOCKED || 0).toLocaleString("id-ID")} • Blocked ISP: ${(isp.BLOCKED_BY_ISP || 0).toLocaleString("id-ID")}`;
@@ -79,7 +82,8 @@
     $("kpiBatchProgress").textContent = String(pending);
     const pct = Math.min(100, Math.round((pending / Math.max(1, batchSize)) * 100));
     $("batchProgressBar").style.width = `${pct}%`;
-    $("kpiBatchTotal").textContent = `${st.csv_batches_total || 0} file CSV batch terbentuk`;
+    $("kpiBatchTotal").textContent = `${st.csv_batches_total || 0} CSV • ${st.zip_archives_total || 0} ZIP`;
+    $("zipProgressMeta").textContent = `${unzippedCsv} / ${zipTarget} CSV`;
 
     $("kpiReview").textContent = (st.needs_review || 0).toLocaleString("id-ID");
     $("kpiCtScanned").textContent = (metrics.ct_entries_processed || 0).toLocaleString("id-ID");
@@ -223,6 +227,36 @@
     }
   }
 
+  async function loadZips() {
+    const data = await api("/api/zips");
+    const list = $("zipsList");
+    list.replaceChildren();
+    const zips = data.zips || [];
+    if (!zips.length) {
+      list.appendChild(
+        el("div", {
+          className: "empty-cell",
+          text: `Belum ada arsip ZIP. Otomatis dibuat setiap ${data.zip_every_csv || 50} file CSV.`,
+        })
+      );
+      return;
+    }
+    for (const z of zips) {
+      const row = el("div", { className: "batch-item" }, [
+        el("div", {}, [
+          el("div", { className: "batch-name", text: `ZIP #${z.zip_no} (${z.csv_count} CSV • ${z.total_links} link)` }),
+          el("div", { className: "batch-meta", text: `${z.filename} • ${z.created_at_utc}` }),
+        ]),
+        el("a", {
+          className: "btn btn-xs btn-primary",
+          href: `/api/zips/${encodeURIComponent(z.filename)}/download`,
+          text: "ZIP",
+        }),
+      ]);
+      list.appendChild(row);
+    }
+  }
+
   async function openDetailModal(findingId) {
     const item = await api(`/api/findings/${findingId}`);
     state.selectedFinding = item;
@@ -348,6 +382,13 @@
         loadFindings(false).catch(() => {});
       } catch (_) {}
     });
+    es.addEventListener("zip_archive_created", (ev) => {
+      try {
+        const z = JSON.parse(ev.data);
+        addLog(`AUTO-ZIP #${z.zip_no} DIBUAT (${z.csv_count} CSV / ${z.total_links} link): ${z.filename}`, "csv");
+        loadZips().catch(() => {});
+      } catch (_) {}
+    });
     es.onerror = () => {
       // Browser auto-reconnects EventSource
     };
@@ -398,6 +439,7 @@
     $("btnRefresh").addEventListener("click", () => {
       loadFindings(false).catch(() => {});
       loadBatches().catch(() => {});
+      loadZips().catch(() => {});
       api("/api/status").then(renderStats).catch(() => {});
     });
 
@@ -414,6 +456,18 @@
           addLog(res.message || "Tidak ada data untuk di-flush.");
         }
       } catch (e) { addLog(`Flush error: ${e.message}`); }
+    });
+
+    $("btnFlushZip").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/zips/flush", { method: "POST" });
+        if (res.flushed) {
+          addLog(`Flush manual: ZIP #${res.zip.zip_no} (${res.zip.csv_count} CSV) dibuat`, "csv");
+          await loadZips();
+        } else {
+          addLog(res.message || "Tidak ada CSV untuk di-ZIP.");
+        }
+      } catch (e) { addLog(`Flush ZIP error: ${e.message}`); }
     });
 
     $("btnInjectSeeds").addEventListener("click", async () => {
@@ -490,7 +544,7 @@
       const snap = await api("/api/status");
       renderStats(snap);
     } catch (_) {}
-    await Promise.all([loadFindings(false).catch(() => {}), loadBatches().catch(() => {})]);
+    await Promise.all([loadFindings(false).catch(() => {}), loadBatches().catch(() => {}), loadZips().catch(() => {})]);
     connectSSE();
   }
 

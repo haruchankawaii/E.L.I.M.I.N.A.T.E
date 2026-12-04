@@ -84,3 +84,14 @@ def test_dashboard_api_endpoints_and_batch_download(tmp_path: Path) -> None:
         upd = client.patch(f"/api/findings/{fid}/review", json={"review_status": "HUMAN_CONFIRMED"})
         assert upd.status_code == 200
         assert upd.json()["review_status"] == "HUMAN_CONFIRMED"
+
+        # Flush & download ZIP archive via API
+        zf = client.post("/api/zips/flush")
+        assert zf.status_code == 200
+        assert zf.json()["flushed"] is True
+        zname = zf.json()["zip"]["filename"]
+        zlist = client.get("/api/zips").json()
+        assert len(zlist["zips"]) == 1
+        zdl = client.get(f"/api/zips/{zname}/download")
+        assert zdl.status_code == 200
+        assert zdl.headers["content-type"] == "application/zip"

@@ -15,6 +15,7 @@ from patroli.models import (
     ISPStatus,
     ReviewStatus,
     Verdict,
+    ZipArchiveRecord,
     utc_now_iso,
 )
 from patroli.security import extract_registered_domain, url_hash
@@ -82,6 +83,17 @@ CREATE TABLE IF NOT EXISTS csv_batches (
     filename TEXT NOT NULL,
     file_path TEXT NOT NULL,
     item_count INTEGER NOT NULL,
+    zip_archive_id INTEGER,
+    created_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS zip_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    zip_no INTEGER UNIQUE NOT NULL,
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    csv_count INTEGER NOT NULL,
+    total_links INTEGER NOT NULL,
     created_at_utc TEXT NOT NULL
 );
 
@@ -124,6 +136,16 @@ class PatroliStorage:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            # Safe idempotent migration for existing databases created prior to zip_archive_id
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(csv_batches)").fetchall()
+            }
+            if "zip_archive_id" not in cols:
+                self._conn.execute("ALTER TABLE csv_batches ADD COLUMN zip_archive_id INTEGER")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_csv_batches_unzipped ON csv_batches(zip_archive_id, batch_no ASC)"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -152,6 +174,42 @@ class PatroliStorage:
                 """,
                 (uh, domain, now, status),
             )
+
+    def bulk_mark_seen_urls(self, url_domain_pairs: list[tuple[str, str]], status: str = "dedup_imported") -> int:
+        """Fast transactional bulk insert into seen_urls for cross-machine Drive/CSV deduplication."""
+        if not url_domain_pairs:
+            return 0
+        now = utc_now_iso()
+        rows = [(url_hash(u), d, now, status) for u, d in url_domain_pairs]
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO seen_urls (url_hash, domain, first_seen_utc, last_status)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+                inserted = self._conn.total_changes - before
+                self._conn.execute("COMMIT")
+                return inserted
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def backup_to_path(self, dest_path: Path) -> None:
+        """Create an atomic, WAL-safe SQLite snapshot (safe for copying to Google Drive FUSE)."""
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
+        with self._lock:
+            dest_conn = sqlite3.connect(str(tmp_path))
+            try:
+                self._conn.backup(dest_conn)
+            finally:
+                dest_conn.close()
+        tmp_path.replace(dest_path)
 
     def increment_metric(self, key: str, delta: int = 1) -> None:
         with self._lock:
@@ -536,6 +594,7 @@ class PatroliStorage:
                     file_path=r["file_path"],
                     item_count=int(r["item_count"]),
                     created_at_utc=r["created_at_utc"],
+                    zip_archive_id=r["zip_archive_id"],
                 )
                 for r in rows
             ]
@@ -554,6 +613,125 @@ class PatroliStorage:
                 filename=r["filename"],
                 file_path=r["file_path"],
                 item_count=int(r["item_count"]),
+                created_at_utc=r["created_at_utc"],
+                zip_archive_id=r["zip_archive_id"],
+            )
+
+    # ------------------------------------------------------------------
+    # Auto-ZIP Archive (every 50 CSV batches) transactional helpers
+    # ------------------------------------------------------------------
+    def count_unzipped_csv_batches(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM csv_batches WHERE zip_archive_id IS NULL"
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def peek_unzipped_csv_batches(self, limit: int) -> list[BatchExportRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM csv_batches
+                WHERE zip_archive_id IS NULL
+                ORDER BY batch_no ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [
+                BatchExportRecord(
+                    id=int(r["id"]),
+                    batch_no=int(r["batch_no"]),
+                    filename=r["filename"],
+                    file_path=r["file_path"],
+                    item_count=int(r["item_count"]),
+                    created_at_utc=r["created_at_utc"],
+                    zip_archive_id=r["zip_archive_id"],
+                )
+                for r in rows
+            ]
+
+    def get_next_zip_no(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(zip_no), 0) AS max_no FROM zip_archives"
+            ).fetchone()
+            return int(row["max_no"]) + 1
+
+    def commit_zip_archive(
+        self,
+        *,
+        zip_no: int,
+        filename: str,
+        file_path: str,
+        csv_batch_ids: list[int],
+        total_links: int,
+    ) -> ZipArchiveRecord:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO zip_archives (zip_no, filename, file_path, csv_count, total_links, created_at_utc)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (zip_no, filename, file_path, len(csv_batch_ids), total_links, now),
+                )
+                zip_id = int(cur.lastrowid)
+                placeholders = ",".join("?" for _ in csv_batch_ids)
+                self._conn.execute(
+                    f"UPDATE csv_batches SET zip_archive_id = ? WHERE id IN ({placeholders})",
+                    [zip_id, *csv_batch_ids],
+                )
+                self._conn.execute("COMMIT")
+                return ZipArchiveRecord(
+                    id=zip_id,
+                    zip_no=zip_no,
+                    filename=filename,
+                    file_path=file_path,
+                    csv_count=len(csv_batch_ids),
+                    total_links=total_links,
+                    created_at_utc=now,
+                )
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_zip_archives(self, limit: int = 100) -> list[ZipArchiveRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM zip_archives ORDER BY zip_no DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                ZipArchiveRecord(
+                    id=int(r["id"]),
+                    zip_no=int(r["zip_no"]),
+                    filename=r["filename"],
+                    file_path=r["file_path"],
+                    csv_count=int(r["csv_count"]),
+                    total_links=int(r["total_links"]),
+                    created_at_utc=r["created_at_utc"],
+                )
+                for r in rows
+            ]
+
+    def get_zip_archive_by_filename(self, filename: str) -> ZipArchiveRecord | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT * FROM zip_archives WHERE filename = ? LIMIT 1",
+                (filename,),
+            ).fetchone()
+            if not r:
+                return None
+            return ZipArchiveRecord(
+                id=int(r["id"]),
+                zip_no=int(r["zip_no"]),
+                filename=r["filename"],
+                file_path=r["file_path"],
+                csv_count=int(r["csv_count"]),
+                total_links=int(r["total_links"]),
                 created_at_utc=r["created_at_utc"],
             )
 
@@ -593,7 +771,7 @@ class PatroliStorage:
     # ------------------------------------------------------------------
     # Summary stats
     # ------------------------------------------------------------------
-    def get_summary_stats(self, batch_size: int = 19) -> dict[str, Any]:
+    def get_summary_stats(self, batch_size: int = 19, zip_every_csv: int = 50) -> dict[str, Any]:
         with self._lock:
             verdict_rows = self._conn.execute(
                 "SELECT verdict, COUNT(*) AS cnt FROM findings GROUP BY verdict"
@@ -608,11 +786,13 @@ class PatroliStorage:
             ).fetchall()
             seen_total = self._conn.execute("SELECT COUNT(*) AS cnt FROM seen_urls").fetchone()["cnt"]
             batches_total = self._conn.execute("SELECT COUNT(*) AS cnt FROM csv_batches").fetchone()["cnt"]
+            zips_total = self._conn.execute("SELECT COUNT(*) AS cnt FROM zip_archives").fetchone()["cnt"]
 
         verdicts = {r["verdict"]: int(r["cnt"]) for r in verdict_rows}
         categories = {r["category"]: int(r["cnt"]) for r in cat_rows}
         isp_counts = {r["isp_status"]: int(r["cnt"]) for r in isp_rows}
         unexported = self.count_unexported_verified()
+        unzipped_csv = self.count_unzipped_csv_batches()
         metrics = self.get_metrics()
 
         return {
@@ -625,6 +805,9 @@ class PatroliStorage:
             "csv_batches_total": int(batches_total),
             "auto_csv_batch_size": batch_size,
             "unexported_verified_pending": unexported,
+            "zip_archives_total": int(zips_total),
+            "auto_zip_every_csv": zip_every_csv,
+            "unzipped_csv_pending": unzipped_csv,
             "metrics": metrics,
         }
 

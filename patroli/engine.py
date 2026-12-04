@@ -21,7 +21,7 @@ from patroli.discovery.spider import (
 from patroli.dns_resolver import DualDNSResolver
 from patroli.exporter import BatchCSVExporter
 from patroli.models import CrawlTask, ISPStatus, Verdict, utc_now_iso
-from patroli.security import is_gov_or_edu_id, normalize_url, url_hash
+from patroli.security import belongs_to_partition, is_gov_or_edu_id, normalize_url, url_hash
 from patroli.storage import PatroliStorage
 from patroli.vision import VisionVerifier
 
@@ -69,10 +69,16 @@ class PatrolOrchestrator:
         return self._running
 
     def status_snapshot(self) -> dict[str, Any]:
-        stats = self.storage.get_summary_stats(batch_size=self.settings.auto_csv_batch_size)
+        stats = self.storage.get_summary_stats(
+            batch_size=self.settings.auto_csv_batch_size,
+            zip_every_csv=self.settings.auto_zip_every_csv,
+        )
         return {
             "running": self._running,
             "started_at_utc": self._started_at_utc,
+            "worker_name": self.settings.worker_name,
+            "partition": f"{self.settings.partition_index}/{self.settings.partition_total}",
+            "drive_sync_enabled": self.settings.drive_sync_dir is not None,
             "stage1_queue_size": self._stage1_queue.qsize(),
             "stage2_queue_size": self._stage2_queue.qsize(),
             "http_workers": self.settings.http_workers,
@@ -115,7 +121,7 @@ class PatrolOrchestrator:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    async def start(self, *, enable_ct: bool | None = None) -> None:
+    async def start(self, *, enable_ct: bool | None = None, enable_browser_stage: bool = True) -> None:
         if self._running:
             return
         self._install_asyncio_noise_filter()
@@ -124,10 +130,23 @@ class PatrolOrchestrator:
         await self.dns.start()
         await self.http_crawler.start()
 
-        # Check if pending unexported findings from a previous session already hit 19
-        existing_batches = await asyncio.to_thread(self.exporter.check_and_export_batches)
+        # Import cross-machine dedup URLs from Drive / external CSV+ZIP folder on startup
+        dedup_dirs = []
+        if self.settings.dedup_import_dir is not None:
+            dedup_dirs.append(self.settings.dedup_import_dir)
+        if self.settings.drive_sync_dir is not None and self.settings.drive_sync_dir not in dedup_dirs:
+            dedup_dirs.append(self.settings.drive_sync_dir)
+        for d in dedup_dirs:
+            imported = await asyncio.to_thread(self.exporter.import_dedup_from_directory, d)
+            if imported > 0:
+                logger.info("Imported %d previously exported URLs for cross-machine dedup from %s", imported, d)
+
+        # Check if pending unexported findings or CSVs from a previous session already hit 19 / 50
+        existing_batches, existing_zips = await asyncio.to_thread(self.exporter.check_export_and_archive)
         for batch in existing_batches:
             await self.publish_event("csv_batch_exported", batch.to_dict())
+        for z in existing_zips:
+            await self.publish_event("zip_archive_created", z.to_dict())
 
         # Start Stage 1 High-Throughput HTTP Worker Pool
         for idx in range(self.settings.http_workers):
@@ -135,14 +154,21 @@ class PatrolOrchestrator:
                 asyncio.create_task(self._stage1_worker(idx), name=f"stage1-http-{idx}")
             )
 
-        # Start Stage 2 Selective Playwright Worker Pool
-        for idx in range(self.settings.browser_workers):
-            self._worker_tasks.append(
-                asyncio.create_task(self._stage2_worker(idx), name=f"stage2-browser-{idx}")
-            )
+        # Start Stage 2 Selective Playwright Worker Pool (can be disabled for ultra-fast Colab HTTP-only mode)
+        if enable_browser_stage:
+            for idx in range(self.settings.browser_workers):
+                self._worker_tasks.append(
+                    asyncio.create_task(self._stage2_worker(idx), name=f"stage2-browser-{idx}")
+                )
 
         # Periodic stats ticker for live dashboard
         self._worker_tasks.append(asyncio.create_task(self._stats_ticker(), name="stats-ticker"))
+
+        # Periodic WAL-safe SQLite checkpoint backup to Google Drive (Colab resilience)
+        if self.settings.drive_sync_dir is not None:
+            self._worker_tasks.append(
+                asyncio.create_task(self._drive_checkpoint_loop(), name="drive-checkpoint")
+            )
 
         use_ct = self.settings.ct_enabled if enable_ct is None else enable_ct
         if use_ct:
@@ -166,6 +192,11 @@ class PatrolOrchestrator:
         await self.http_crawler.close()
         await self.browser_crawler.close()
         await self.dns.close()
+        if self.settings.drive_sync_dir is not None:
+            try:
+                await asyncio.to_thread(self.exporter.sync_db_checkpoint_to_drive)
+            except Exception as exc:
+                logger.warning("Final Drive DB checkpoint failed: %s", exc)
         await self.publish_event("engine_status", {"running": False})
 
     @staticmethod
@@ -197,6 +228,14 @@ class PatrolOrchestrator:
     async def enqueue_task(self, task: CrawlTask, *, allow_rescan: bool = False) -> bool:
         norm = normalize_url(task.url)
         if not norm:
+            return False
+        # Enforce deterministic hash partitioning across all auto-discovered & spidered URLs
+        if (
+            not allow_rescan
+            and task.source != "manual_seed"
+            and self.settings.partition_total > 1
+            and not belongs_to_partition(norm, self.settings.partition_index, self.settings.partition_total)
+        ):
             return False
         uh = url_hash(norm)
         if not allow_rescan:
@@ -498,7 +537,7 @@ class PatrolOrchestrator:
         return updated
 
     async def _trigger_auto_csv_check(self) -> None:
-        batches = await asyncio.to_thread(self.exporter.check_and_export_batches)
+        batches, zips = await asyncio.to_thread(self.exporter.check_export_and_archive)
         for batch in batches:
             logger.info(
                 "AUTO-CSV BATCH #%d CREATED (%d verified links): %s",
@@ -507,6 +546,25 @@ class PatrolOrchestrator:
                 batch.file_path,
             )
             await self.publish_event("csv_batch_exported", batch.to_dict())
+        for z in zips:
+            logger.info(
+                "AUTO-ZIP ARCHIVE #%d CREATED (%d CSVs / %d links): %s",
+                z.zip_no,
+                z.csv_count,
+                z.total_links,
+                z.file_path,
+            )
+            await self.publish_event("zip_archive_created", z.to_dict())
+
+    async def _drive_checkpoint_loop(self) -> None:
+        while self._running:
+            try:
+                await asyncio.sleep(60.0)
+                await asyncio.to_thread(self.exporter.sync_db_checkpoint_to_drive)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Periodic Drive checkpoint warning: %s", exc)
 
     async def _stats_ticker(self) -> None:
         while self._running:

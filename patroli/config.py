@@ -22,6 +22,15 @@ class Settings(BaseSettings):
     # Storage & Export
     data_dir: Path = Field(default=Path("data"))
     auto_csv_batch_size: int = Field(default=19, ge=1, le=10000)
+    auto_zip_every_csv: int = Field(default=50, ge=0, le=10000)
+    remove_csv_after_zip: bool = Field(default=False)
+
+    # Distributed Multi-Worker Partitioning & Google Drive Sync (Anti-Duplicate Local vs Colab)
+    worker_name: str = Field(default="local")
+    partition_index: int = Field(default=0, ge=0, le=99)
+    partition_total: int = Field(default=1, ge=1, le=100)
+    drive_sync_dir: Path | None = Field(default=None)
+    dedup_import_dir: Path | None = Field(default=None)
 
     # High-Throughput Concurrency & Guardrails (Safe Bounded Patrol)
     http_workers: int = Field(default=120, ge=1, le=500)
@@ -79,13 +88,22 @@ class Settings(BaseSettings):
         return self.data_dir / "exports"
 
     @property
+    def zips_dir(self) -> Path:
+        return self.data_dir / "exports" / "zips"
+
+    @property
     def screenshots_dir(self) -> Path:
         return self.data_dir / "screenshots"
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.exports_dir.mkdir(parents=True, exist_ok=True)
+        self.zips_dir.mkdir(parents=True, exist_ok=True)
         self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+        if self.drive_sync_dir is not None:
+            (self.drive_sync_dir / "csv" / self.worker_name).mkdir(parents=True, exist_ok=True)
+            (self.drive_sync_dir / "zips").mkdir(parents=True, exist_ok=True)
+            (self.drive_sync_dir / "state").mkdir(parents=True, exist_ok=True)
 
     def load_proxies(self) -> list[str]:
         proxies: list[str] = []

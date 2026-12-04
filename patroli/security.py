@@ -469,6 +469,33 @@ def url_hash(normalized_url: str) -> str:
     return hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()
 
 
+def belongs_to_partition(host_or_url: str, partition_index: int, partition_total: int) -> bool:
+    """Deterministically assign a domain/URL to one worker partition so Local (0/2) and Colab (1/2) have 0% overlap."""
+    if partition_total <= 1:
+        return True
+    raw = host_or_url.strip().lower()
+    if "://" in raw:
+        host = (urlsplit(raw).hostname or "").lower()
+    else:
+        host = raw.split("/")[0].split(":")[0].lstrip("*.").rstrip(".")
+    reg = extract_registered_domain(host) or host
+    digest = hashlib.sha256(reg.encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:8], "big") % partition_total
+    return bucket == partition_index
+
+
+def parse_partition_spec(spec: str) -> tuple[int, int]:
+    """Parse 'INDEX/TOTAL' partition string (e.g. '0/2' for Local, '1/2' for Colab)."""
+    parts = spec.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Format partition harus INDEX/TOTAL (contoh: 0/2 atau 1/2), diterima: {spec}")
+    idx = int(parts[0])
+    total = int(parts[1])
+    if total < 1 or idx < 0 or idx >= total:
+        raise ValueError(f"Nilai partition tidak valid ({idx}/{total}): harus 0 <= INDEX < TOTAL")
+    return idx, total
+
+
 def safe_filename_slug(text: str, max_len: int = 48) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", text).strip("._-")
     return (slug[:max_len] or "item")

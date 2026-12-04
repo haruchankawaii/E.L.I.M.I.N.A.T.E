@@ -17,6 +17,7 @@
     </div>
     <div class="topbar-controls">
       <span id="engineBadge" class="status-pill stopped">STOPPED</span>
+      <span id="workerBadge" class="meta-pill">Worker: local (0/1)</span>
       <span id="ctBadge" class="meta-pill">CT Logs: 0</span>
       <span id="queueBadge" class="meta-pill">Queue S1: 0 • S2: 0</span>
       <button id="btnStart" class="btn btn-primary" type="button">Start Patrol</button>
@@ -115,6 +116,16 @@
         </div>
         <div id="batchesList" class="batches-list">
           <div class="empty-cell">Belum ada batch CSV. File otomatis dibuat setiap 19 link ilegal tervalidasi.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header compact">
+          <h2>Auto-ZIP Archives (<span id="zipProgressMeta">0 / 50 CSV</span>)</h2>
+          <button id="btnFlushZip" class="btn btn-xs" type="button" title="Bungkus sisa file CSV yang belum genap 50 menjadi ZIP sekarang">Flush ZIP</button>
+        </div>
+        <div id="zipsList" class="batches-list">
+          <div class="empty-cell">Belum ada arsip ZIP. File ZIP otomatis dibuat setiap 50 file CSV terbentuk.</div>
         </div>
       </section>
 

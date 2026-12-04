@@ -15,7 +15,8 @@ from rich.table import Table
 
 from patroli.config import Settings
 from patroli.engine import PatrolOrchestrator
-from patroli.exporter import BatchCSVExporter
+from patroli.exporter import BatchCSVExporter, merge_and_deduplicate_exports
+from patroli.security import parse_partition_spec
 from patroli.storage import PatroliStorage
 from patroli.web.app import create_app
 
@@ -42,6 +43,12 @@ def _build_settings(
     *,
     data_dir: Optional[Path] = None,
     auto_csv_batch: Optional[int] = None,
+    auto_zip_every: Optional[int] = None,
+    remove_csv_after_zip: Optional[bool] = None,
+    worker_name: Optional[str] = None,
+    partition: Optional[str] = None,
+    drive_sync_dir: Optional[Path] = None,
+    dedup_dir: Optional[Path] = None,
     workers: Optional[int] = None,
     browser_workers: Optional[int] = None,
     backfill: Optional[int] = None,
@@ -56,6 +63,20 @@ def _build_settings(
         overrides["data_dir"] = data_dir
     if auto_csv_batch is not None:
         overrides["auto_csv_batch_size"] = auto_csv_batch
+    if auto_zip_every is not None:
+        overrides["auto_zip_every_csv"] = auto_zip_every
+    if remove_csv_after_zip is not None:
+        overrides["remove_csv_after_zip"] = remove_csv_after_zip
+    if worker_name is not None:
+        overrides["worker_name"] = worker_name
+    if partition is not None:
+        p_idx, p_tot = parse_partition_spec(partition)
+        overrides["partition_index"] = p_idx
+        overrides["partition_total"] = p_tot
+    if drive_sync_dir is not None:
+        overrides["drive_sync_dir"] = drive_sync_dir
+    if dedup_dir is not None:
+        overrides["dedup_import_dir"] = dedup_dir
     if workers is not None:
         overrides["http_workers"] = workers
     if browser_workers is not None:
@@ -80,7 +101,14 @@ def run(
     seed_file: Optional[Path] = typer.Option(None, "--seed-file", help="File .txt berisi daftar seed URL/domain (1 per baris)."),
     workers: int = typer.Option(120, "--workers", help="Jumlah async HTTP Stage 1 worker paralel."),
     browser_workers: int = typer.Option(2, "--browser-workers", help="Jumlah Stage 2 Playwright worker."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Matikan Stage 2 Playwright (mode HTTP-only super cepat, cocok untuk Colab throughput tinggi)."),
     auto_csv_batch: int = typer.Option(19, "--auto-csv-batch", help="Auto-convert ke CSV setiap N link ilegal tervalidasi (default: 19)."),
+    auto_zip_every: int = typer.Option(50, "--auto-zip-every", help="Auto-convert menjadi file ZIP setiap N file CSV terbentuk (default: 50, 0 = nonaktif)."),
+    remove_csv_after_zip: bool = typer.Option(False, "--remove-csv-after-zip", help="Hapus file CSV lepas setelah berhasil masuk arsip ZIP."),
+    worker_name: str = typer.Option("local", "--worker-name", help="Label worker untuk prefix nama file CSV/ZIP (mis. 'local' atau 'colab')."),
+    partition: str = typer.Option("0/1", "--partition", help="Pembagian kerja anti-duplikat INDEX/TOTAL (mis. '0/2' untuk Lokal dan '1/2' untuk Colab)."),
+    drive_sync_dir: Optional[Path] = typer.Option(None, "--drive-sync-dir", help="Folder sinkronisasi Google Drive (mis. /content/drive/MyDrive/PatroliCrawler)."),
+    dedup_dir: Optional[Path] = typer.Option(None, "--dedup-dir", help="Folder berisi CSV/ZIP lama dari mesin lain untuk di-import sebagai dedup saat startup."),
     backfill: int = typer.Option(10000, "--backfill", help="Jumlah entri sertifikat CT Log terbaru yang disisir saat pertama mulai."),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy HTTP/SOCKS5 opsional (mis. socks5://127.0.0.1:1080)."),
     proxy_file: Optional[Path] = typer.Option(None, "--proxy-file", help="File daftar proxy rotasi (1 per baris)."),
@@ -96,6 +124,12 @@ def run(
     settings = _build_settings(
         data_dir=data_dir,
         auto_csv_batch=auto_csv_batch,
+        auto_zip_every=auto_zip_every,
+        remove_csv_after_zip=remove_csv_after_zip,
+        worker_name=worker_name,
+        partition=partition,
+        drive_sync_dir=drive_sync_dir,
+        dedup_dir=dedup_dir,
         workers=workers,
         browser_workers=browser_workers,
         backfill=backfill,
@@ -117,14 +151,18 @@ def run(
     if no_dashboard:
         async def _headless_runner() -> None:
             engine = PatrolOrchestrator(settings)
-            await engine.start(enable_ct=not no_ct)
+            await engine.start(enable_ct=not no_ct, enable_browser_stage=not no_browser)
             if seed_urls:
                 added = await engine.add_manual_seeds(seed_urls)
                 console.print(f"[green]Injected {len(added)} manual seeds.[/green]")
             console.print(
-                f"[bold cyan]Patroli Headless berjalan[/bold cyan] | Workers: {workers} | "
-                f"Auto-CSV: setiap [bold yellow]{auto_csv_batch}[/bold yellow] link tervalidasi -> {settings.exports_dir.resolve()}"
+                f"[bold cyan]Patroli Headless berjalan[/bold cyan] | Worker: [bold]{worker_name}[/bold] "
+                f"(Partisi {partition}) | Workers: {workers} | "
+                f"Auto-CSV: [bold yellow]{auto_csv_batch} link[/bold yellow] | "
+                f"Auto-ZIP: [bold yellow]{auto_zip_every} CSV[/bold yellow]"
             )
+            if drive_sync_dir:
+                console.print(f"[green]Google Drive Auto-Sync aktif ->[/green] {drive_sync_dir}")
             try:
                 while True:
                     await asyncio.sleep(10)
@@ -132,10 +170,10 @@ def run(
                     st = snap["stats"]
                     m = st["metrics"]
                     console.print(
-                        f"CT={m.get('ct_entries_processed', 0)} | S1={m.get('urls_crawled_stage1', 0)} | "
-                        f"S2={m.get('urls_crawled_stage2', 0)} | [bold red]Verified={st['verified_illegal']}[/bold red] | "
-                        f"Review={st['needs_review']} | CSV Batch={st['csv_batches_total']} "
-                        f"({st['unexported_verified_pending']}/{auto_csv_batch})"
+                        f"CT={m.get('ct_entries_processed', 0):,} | S1={m.get('urls_crawled_stage1', 0):,} | "
+                        f"S2={m.get('urls_crawled_stage2', 0):,} | [bold red]Verified={st['verified_illegal']:,}[/bold red] | "
+                        f"CSV={st['csv_batches_total']} ({st['unexported_verified_pending']}/{auto_csv_batch}) | "
+                        f"ZIP={st['zip_archives_total']} ({st['unzipped_csv_pending']}/{auto_zip_every})"
                     )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 pass
@@ -156,7 +194,9 @@ def run(
 
     console.print(
         f"[bold green]Patroli Crawler + Dashboard aktif:[/bold green] http://{host}:{port}\n"
-        f"[cyan]Auto-CSV Batch:[/cyan] otomatis convert setiap [bold yellow]{auto_csv_batch}[/bold yellow] link ilegal tervalidasi -> {settings.exports_dir.resolve()}"
+        f"[cyan]Worker:[/cyan] {worker_name} (Partisi {partition}) | "
+        f"[cyan]Auto-CSV:[/cyan] setiap [bold yellow]{auto_csv_batch}[/bold yellow] link | "
+        f"[cyan]Auto-ZIP:[/cyan] setiap [bold yellow]{auto_zip_every}[/bold yellow] CSV -> {settings.exports_dir.resolve()}"
     )
     try:
         uvicorn.run(web_app, host=host, port=port, log_level="warning")
@@ -231,9 +271,10 @@ def export(
     fmt: str = typer.Option("csv", "--fmt", help="Format: csv atau jsonl."),
     verdict: str = typer.Option("VERIFIED_ILLEGAL", "--verdict", help="VERIFIED_ILLEGAL | NEEDS_REVIEW | ALL"),
     flush_batch: bool = typer.Option(False, "--flush-batch", help="Flush sisa link (<19) menjadi file batch CSV."),
+    flush_zip: bool = typer.Option(False, "--flush-zip", help="Flush sisa CSV (<50) menjadi file arsip ZIP."),
     data_dir: Path = typer.Option(Path("data"), "--data-dir"),
 ) -> None:
-    """Ekspor streaming CSV/JSONL (aman untuk 100k+ baris) atau flush batch CSV."""
+    """Ekspor streaming CSV/JSONL (aman untuk 100k+ baris) atau flush batch CSV / ZIP."""
     settings = _build_settings(data_dir=data_dir)
     storage = PatroliStorage(settings.db_path)
     exporter = BatchCSVExporter(settings, storage)
@@ -244,6 +285,14 @@ def export(
                 console.print(f"[green]Batch #{rec.batch_no} ({rec.item_count} link) disimpan:[/green] {rec.file_path}")
             else:
                 console.print("[yellow]Tidak ada link tervalidasi yang menunggu ekspor.[/yellow]")
+            if not flush_zip:
+                return
+        if flush_zip:
+            zrec = exporter.flush_partial_zip()
+            if zrec:
+                console.print(f"[green]ZIP #{zrec.zip_no} ({zrec.csv_count} CSV / {zrec.total_links} link) disimpan:[/green] {zrec.file_path}")
+            else:
+                console.print("[yellow]Tidak ada file CSV yang menunggu di-ZIP.[/yellow]")
             return
         v_filter = None if verdict.upper() == "ALL" else verdict
         count = exporter.export_all_to_file(out, fmt=fmt, verdict=v_filter)
@@ -252,17 +301,32 @@ def export(
         storage.close()
 
 
+@app.command("merge-exports")
+def merge_exports(
+    sources: list[Path] = typer.Argument(..., help="Daftar folder berisi CSV/ZIP (mis. data/exports dan folder Drive Colab)."),
+    out: Path = typer.Option(Path("data/exports/master_deduplicated.csv"), "--out", "-o", help="Path file master CSV bebas duplikat."),
+) -> None:
+    """Gabungkan semua file CSV dan ZIP dari PC Lokal + Google Colab menjadi 1 master CSV bebas duplikat."""
+    unique_count, dup_count = merge_and_deduplicate_exports(sources, out)
+    console.print(
+        f"[bold green]Selesai menggabungkan![/bold green] "
+        f"Unik: [bold]{unique_count:,}[/bold] link | Duplikat dibuang: [yellow]{dup_count:,}[/yellow] -> {out.resolve()}"
+    )
+
+
 @app.command()
 def status(
     data_dir: Path = typer.Option(Path("data"), "--data-dir"),
     auto_csv_batch: int = typer.Option(19, "--auto-csv-batch"),
+    auto_zip_every: int = typer.Option(50, "--auto-zip-every"),
 ) -> None:
-    """Tampilkan ringkasan database temuan dan daftar Auto-CSV Batch (19 link/batch)."""
-    settings = _build_settings(data_dir=data_dir, auto_csv_batch=auto_csv_batch)
+    """Tampilkan ringkasan database temuan, Auto-CSV Batch (19 link), dan Auto-ZIP Archive (50 CSV)."""
+    settings = _build_settings(data_dir=data_dir, auto_csv_batch=auto_csv_batch, auto_zip_every=auto_zip_every)
     storage = PatroliStorage(settings.db_path)
     try:
-        st = storage.get_summary_stats(batch_size=auto_csv_batch)
-        batches = storage.list_csv_batches(limit=20)
+        st = storage.get_summary_stats(batch_size=auto_csv_batch, zip_every_csv=auto_zip_every)
+        batches = storage.list_csv_batches(limit=15)
+        zips = storage.list_zip_archives(limit=15)
         table = Table(title="Patroli Crawler Status")
         table.add_column("Metric")
         table.add_column("Value", justify="right")
@@ -271,6 +335,8 @@ def status(
         table.add_row("Total Seen URLs", str(st["total_seen_urls"]))
         table.add_row("Auto-CSV Progress", f"{st['unexported_verified_pending']} / {auto_csv_batch}")
         table.add_row("Total CSV Batches", str(st["csv_batches_total"]))
+        table.add_row("Auto-ZIP Progress", f"{st['unzipped_csv_pending']} / {auto_zip_every} CSV")
+        table.add_row("Total ZIP Archives", str(st["zip_archives_total"]))
         table.add_row("CT Entries Scanned", str(st["metrics"].get("ct_entries_processed", 0)))
         table.add_row("Stage 1 Crawls", str(st["metrics"].get("urls_crawled_stage1", 0)))
         table.add_row("Stage 2 Renders", str(st["metrics"].get("urls_crawled_stage2", 0)))
@@ -284,6 +350,15 @@ def status(
             for b in batches:
                 bt.add_row(str(b.batch_no), str(b.item_count), b.filename, b.created_at_utc)
             console.print(bt)
+        if zips:
+            zt = Table(title="Recent Auto-ZIP Archives")
+            zt.add_column("ZIP #")
+            zt.add_column("CSVs", justify="right")
+            zt.add_column("Links", justify="right")
+            zt.add_column("Filename")
+            for z in zips:
+                zt.add_row(str(z.zip_no), str(z.csv_count), str(z.total_links), z.filename)
+            console.print(zt)
     finally:
         storage.close()
 
