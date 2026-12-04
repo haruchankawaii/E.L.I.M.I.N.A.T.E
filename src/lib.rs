@@ -1,6 +1,7 @@
 mod cli;
 mod crawl;
 mod engine;
+mod feeds;
 mod model;
 mod signals;
 mod sources;

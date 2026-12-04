@@ -29,6 +29,9 @@ enum Command {
         archive: Option<PathBuf>,
         #[arg(long)]
         no_urlscan: bool,
+        /// Baca umpan domain publik judol Indonesia dan phishing.
+        #[arg(long)]
+        public_feeds: bool,
         /// Ambil kueri urlscan dari berkas teks, satu ekspresi per baris.
         #[arg(long)]
         queries_file: Option<PathBuf>,
@@ -93,6 +96,7 @@ pub fn run_cli() -> Result<()> {
         Some(Command::Discover {
             archive,
             no_urlscan,
+            public_feeds,
             queries_file,
             seed,
             seeds_file,
@@ -112,6 +116,7 @@ pub fn run_cli() -> Result<()> {
         }) => {
             let mut settings = Settings {
                 use_urlscan: !no_urlscan,
+                use_public_feeds: Some(public_feeds),
                 crawl_seeds: seed.join("\n"),
                 crawl_all_links: collect_all_links,
                 continuous,

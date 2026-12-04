@@ -8,6 +8,7 @@ Buka pintasan **E.L.I.M.I.N.A.T.E.** atau `eliminate-gui.exe` untuk menjalankan 
 
 ### Sumber pencarian
 
+- **Umpan domain publik.** Aktif otomatis pada profil yang sebelumnya hanya memakai urlscan. Aplikasi membaca daftar komunitas judol Indonesia dari `anti-gambling-domains` (BSD-3-Clause, arfshl) dan daftar domain DNS PhishDestroy (CC0 1.0). Tiap entri disimpan sebagai URL akar dengan sumber aslinya, lalu diteruskan sebagai kandidat. Snapshot dipakai ulang dari cache dan diperbarui paling sering setiap 12 jam. Pengaturan pencarian menyediakan pilihan untuk mengaktifkan atau menonaktifkan sumber ini. [anti-gambling-domains](https://github.com/arfshl/anti-gambling-domains) · [PhishDestroy](https://phishdestroy.io/dataset)
 - **Crawler HTML dan sitemap.** Isi **URL awal** dengan halaman atau sitemap pada hostname publik yang mengizinkan crawling, satu URL per baris. Aplikasi membaca HTML, sitemap XML, dan sitemap gzip dalam batas ukuran respons. Antrean mengikuti tautan HTTP(S) pada hostname yang diaktifkan melalui URL awal. Tautan keluar dapat disimpan sebagai kandidat beserta halaman asalnya. Secara bawaan pencocokan memakai frasa spesifik pada URL, judul, atau teks tautan. Centang **Sertakan tautan keluar tanpa kecocokan frasa** untuk memperluas penemuan. [Standar robots.txt](https://www.rfc-editor.org/rfc/rfc9309.html)
 - **Arsip publik urlscan.** Katalog bawaan mencakup judol, phishing, dan penipuan. Tambahkan katalog ke kueri kustom dari Pengaturan. Kueri diambil bergiliran dengan posisi terpisah untuk setiap kueri. Ukuran halaman dibatasi oleh pengaturan halaman dan batch. `URLSCAN_API_KEY` bersifat opsional. Waktu reset kuota disimpan agar tetap berlaku setelah aplikasi dibuka lagi. [Referensi kueri](https://docs.urlscan.io/pages/search-api-reference) · [Kuota urlscan.io](https://docs.urlscan.io/pages/api-rate-limits)
 - **Arsip dan feed lokal.** Isi lokasi file atau folder `.parquet`, `.jsonl`, `.ndjson`, atau `.csv`. Format mendukung kolom wajib `url` dan kolom opsional `observed_at`, `evidence_url`, dan `title`. Shard Common Crawl memakai `fetch_time` dan `content_languages`. CSV PhishTank bisa diimpor dengan waktu `submission_time` dan bukti `phish_detail_url`. Filter bahasa dan istilah bersifat opsional. Untuk volume besar, masukkan beberapa bagian terpilih dari arsip. [Common Crawl URL Index](https://www.commoncrawl.org/url-index) · [PhishTank](https://www.phishtank.org/developer_info.php)
@@ -28,6 +29,7 @@ Di riwayat, pilih run dan format **CSV**, **JSON**, atau **Parquet**. Ketiganya 
 
 ```powershell
 .\eliminate.exe discover --archive 'D:\Arsip\commoncrawl.parquet' --no-urlscan --target 100000 --max-rows 200000 --batch-size 1024 --pause-ms 25
+.\eliminate.exe discover --public-feeds --no-urlscan --target 100000 --max-rows 200000 --batch-size 1024
 .\eliminate.exe discover --seeds-file 'D:\Arsip\sumber-publik.txt' --no-urlscan --continuous
 .\eliminate.exe history
 .\eliminate.exe export --run 1 --format parquet --output 'candidates.parquet'

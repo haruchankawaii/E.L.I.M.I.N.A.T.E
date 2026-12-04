@@ -90,6 +90,7 @@ impl DesktopApp {
             Err(error) => (Settings::default(), Some(error.to_string())),
         };
         settings.upgrade_catalog();
+        settings.use_public_feeds = Some(settings.public_feeds_enabled());
         let export_dir = database.with_file_name("exports").display().to_string();
         let mut app = Self {
             database,
@@ -527,6 +528,16 @@ impl DesktopApp {
                 format!("Target {} URL baru", number(self.settings.target))
             };
             ui.label(RichText::new(target).color(MUTED));
+            if self.settings.public_feeds_enabled() {
+                ui.label(
+                    RichText::new("Umpan domain publik aktif")
+                        .size(12.0)
+                        .color(TEAL),
+                )
+                .on_hover_text(
+                    "Daftar judol Indonesia dan phishing dibaca saat pencarian dimulai.",
+                );
+            }
         });
         ui.add_space(5.0);
         let run = self.active.as_ref().or(self.selected.as_ref());
@@ -585,12 +596,12 @@ impl DesktopApp {
                         ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(RichText::new(label).size(12.0).color(MUTED));
-                        ui.label(
-                            RichText::new(number(value))
-                                .size(21.0)
-                                .strong()
-                                .color(color),
-                        );
+                        if label == "HTTP crawler" && value == 0 && !self.settings.has_crawl_input() {
+                            ui.label(RichText::new("Perlu URL awal").size(16.0).color(AMBER))
+                                .on_hover_text("Isi URL awal di Pengaturan untuk membaca HTML dan sitemap dari host publik yang mengizinkan crawling.");
+                        } else {
+                            ui.label(RichText::new(number(value)).size(21.0).strong().color(color));
+                        }
                     });
                 }
             });
@@ -826,7 +837,7 @@ impl DesktopApp {
                     }
                 }
                 if ui.button("Pulihkan bawaan").clicked() {
-                    self.settings = Settings::default();
+                    self.settings = Settings { use_public_feeds: Some(true), ..Settings::default() };
                     self.message("Nilai bawaan dimuat. Simpan untuk menggunakannya pada pembukaan berikutnya.", false);
                 }
             });
@@ -842,6 +853,11 @@ impl DesktopApp {
         panel(16).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Sumber kandidat").size(19.0).strong().color(TEXT));
+            let mut public_feeds = self.settings.public_feeds_enabled();
+            if ui.checkbox(&mut public_feeds, "Umpan domain publik").changed() {
+                self.settings.use_public_feeds = Some(public_feeds);
+            }
+            ui.label(RichText::new("Daftar judol Indonesia dan phishing dari sumber publik. Kandidat disimpan sebagai URL akar domain.").size(12.0).color(MUTED));
             ui.checkbox(&mut self.settings.use_urlscan, "Arsip publik urlscan.io");
             ui.add_enabled_ui(self.settings.use_urlscan, |ui| {
                 input_title(ui, "Kueri urlscan", "Satu ekspresi pencarian per baris.");
@@ -951,9 +967,10 @@ impl DesktopApp {
                 .saturating_mul(self.settings.max_requests)
                 .min(self.settings.max_rows);
             if self.settings.use_urlscan
+                && !self.settings.public_feeds_enabled()
                 && !self.settings.continuous
                 && self.settings.archive_path.trim().is_empty()
-                && self.settings.crawl_seeds.trim().is_empty()
+                && !self.settings.has_crawl_input()
                 && self.settings.target > online_limit
             {
                 ui.add_space(7.0);

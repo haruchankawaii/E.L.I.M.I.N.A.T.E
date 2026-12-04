@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     crawl::{CrawlBatch, Crawler},
+    feeds::{Feed, PublicFeeds},
     model::{Candidate, RunSummary, Settings},
     sources::{ArchiveReader, UrlscanClient, UrlscanHttpError, UrlscanPage, archive_files},
     store::{IngestStats, Store},
@@ -75,7 +76,7 @@ pub fn run(
     };
     (discovery.notify)(&discovery.summary);
 
-    if let Err(error) = discovery.collect() {
+    if let Err(error) = discovery.collect(database) {
         discovery.summary.status = "failed".into();
         discovery.summary.note = format!("{error:#}");
     } else {
@@ -128,14 +129,30 @@ struct Discovery<'a, F> {
 }
 
 impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
-    fn collect(&mut self) -> Result<()> {
+    fn collect(&mut self, database: &Path) -> Result<()> {
         self.claim_pending()?;
         let crawler = Crawler::open(self.settings, &mut self.store)?;
+        let feeds = if self.settings.public_feeds_enabled() {
+            match PublicFeeds::open(database) {
+                Ok(feeds) => Some(feeds),
+                Err(error) => {
+                    self.record_note(format!("Umpan publik · {error:#}."));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if self.settings.continuous {
-            return self.collect_continuously(crawler.as_ref());
+            return self.collect_continuously(crawler.as_ref(), feeds.as_ref());
         }
         if let Some(crawler) = &crawler {
             self.collect_crawler(crawler)?;
+        }
+        if self.running()
+            && let Some(feeds) = &feeds
+        {
+            self.collect_public_feeds(feeds)?;
         }
         if self.running() && self.settings.use_urlscan {
             self.collect_urlscan()?;
@@ -151,13 +168,45 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
             if !self.running() {
                 break;
             }
-            if let Some(mut archive) = self.open_archive(path)? {
+            if let Some(mut archive) = self.open_archive(path, None)? {
                 while self.running() && self.archive_step(&mut archive)? {
                     self.pause(Duration::from_millis(self.settings.pause_ms));
                 }
             }
         }
         Ok(())
+    }
+
+    fn collect_public_feeds(&mut self, feeds: &PublicFeeds) -> Result<i64> {
+        self.summary.status = "running".into();
+        self.summary.note = "Menyiapkan umpan domain publik.".into();
+        (self.notify)(&self.summary);
+        let poll = feeds.poll(&mut self.store)?;
+        for note in poll.notes {
+            self.record_note(note);
+        }
+        let mut ready = VecDeque::new();
+        for (path, feed) in poll.archives {
+            if let Some(archive) = self.open_archive(path, Some(feed))? {
+                ready.push_back(archive);
+            }
+        }
+        let before = self.summary.new;
+        while self.running()
+            && let Some(mut archive) = ready.pop_front()
+        {
+            self.summary.note = "Membaca umpan domain publik.".into();
+            if self.archive_step(&mut archive)? {
+                ready.push_back(archive);
+            }
+        }
+        if self.summary.new > before {
+            self.record_note(format!(
+                "Umpan publik menyumbang {} URL akar kandidat.",
+                self.summary.new - before
+            ));
+        }
+        Ok(poll.refresh_at)
     }
 
     fn archive_paths(&mut self) -> Vec<PathBuf> {
@@ -193,7 +242,11 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         Ok(())
     }
 
-    fn collect_continuously(&mut self, crawler: Option<&Crawler>) -> Result<()> {
+    fn collect_continuously(
+        &mut self,
+        crawler: Option<&Crawler>,
+        feeds: Option<&PublicFeeds>,
+    ) -> Result<()> {
         let client = self
             .settings
             .use_urlscan
@@ -204,6 +257,7 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         let mut archive_files = VecDeque::new();
         let mut archive = None;
         let mut archive_due = 0;
+        let mut feed_due = 0;
         let use_archive = !self.settings.archive_path.trim().is_empty();
         let mut search_due = self.urlscan_cooldown()?.unwrap_or_default();
         while self.running() {
@@ -214,6 +268,14 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                 self.summary.status = "running".into();
                 self.record_crawl(batch)?;
                 worked = true;
+            }
+            if self.running()
+                && let Some(feeds) = feeds
+                && now_ms() >= feed_due
+            {
+                let before = self.summary.raw;
+                feed_due = self.collect_public_feeds(feeds)?;
+                worked |= self.summary.raw > before;
             }
             let now = now_ms();
             if now >= window_until {
@@ -249,7 +311,7 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                 while archive.is_none()
                     && let Some(path) = archive_files.pop_front()
                 {
-                    archive = self.open_archive(path)?;
+                    archive = self.open_archive(path, None)?;
                 }
                 if let Some(active) = &mut archive {
                     self.summary.status = "running".into();
@@ -278,6 +340,9 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                 let mut delay = 1_000;
                 if use_archive {
                     delay = delay.min(archive_due.saturating_sub(now_ms()));
+                }
+                if feeds.is_some() {
+                    delay = delay.min(feed_due.saturating_sub(now_ms()));
                 }
                 if client.is_some() {
                     delay = delay.min(search_due.saturating_sub(now_ms()));
@@ -521,11 +586,17 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                     Err(error) => {
                         let detail = format!("{error:#}");
                         self.summary.note = format!("urlscan · {}.", detail.trim_end_matches('.'));
-                        self.record_note(self.summary.note.clone());
                         window.exhausted = true;
                         let status = error
                             .downcast_ref::<UrlscanHttpError>()
                             .map(|error| error.status);
+                        if status == Some(429) {
+                            self.source_notes.retain(|note| note != &self.summary.note);
+                            self.source_notes.insert(0, self.summary.note.clone());
+                            self.source_notes.truncate(6);
+                        } else {
+                            self.record_note(self.summary.note.clone());
+                        }
                         if matches!(status, Some(401 | 403 | 429)) {
                             if matches!(status, Some(401 | 403)) && !wait_for_quota {
                                 let deadline = now_ms() + HOUR_MS;
@@ -548,7 +619,7 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         Ok(())
     }
 
-    fn open_archive(&mut self, path: PathBuf) -> Result<Option<ActiveArchive>> {
+    fn open_archive(&mut self, path: PathBuf, feed: Option<Feed>) -> Result<Option<ActiveArchive>> {
         let attributes = match path.metadata() {
             Ok(attributes) => attributes,
             Err(error) => {
@@ -561,13 +632,14 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |time| time.as_nanos());
+        let (languages, terms) = self.archive_filters(feed);
         let key = serde_json::to_string(&(
             "archive-v1",
             &path,
             attributes.len(),
             modified,
-            &self.settings.archive_languages,
-            &self.settings.archive_terms,
+            languages,
+            terms,
         ))?;
         let offset = self.store.cursor(&key)?;
         if offset.as_deref() == Some("eof") {
@@ -579,13 +651,7 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
             .transpose()?
             .unwrap_or(0);
         let size = self.settings.batch_size.min(self.remaining_rows());
-        let reader = match ArchiveReader::open(
-            &path,
-            offset,
-            size,
-            &self.settings.archive_languages,
-            &self.settings.archive_terms,
-        ) {
+        let reader = match ArchiveReader::open(&path, offset, size, languages, terms) {
             Ok(reader) => reader,
             Err(error) => {
                 self.record_note(format!("Arsip {} · {error:#}.", path.display()));
@@ -598,27 +664,46 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
             offset,
             size,
             reader,
+            feed,
         }))
+    }
+
+    fn archive_filters(&self, feed: Option<Feed>) -> (&str, &str) {
+        if feed.is_some() {
+            ("", "")
+        } else {
+            (
+                &self.settings.archive_languages,
+                &self.settings.archive_terms,
+            )
+        }
     }
 
     fn archive_step(&mut self, archive: &mut ActiveArchive) -> Result<bool> {
         if self.remaining_rows() < archive.size {
             archive.size = self.remaining_rows();
+            let (languages, terms) = self.archive_filters(archive.feed);
             archive.reader = ArchiveReader::open(
                 &archive.path,
                 archive.offset,
                 archive.size,
-                &self.settings.archive_languages,
-                &self.settings.archive_terms,
+                languages,
+                terms,
             )?;
         }
         match archive.reader.next_batch() {
-            Ok(Some(batch)) => {
+            Ok(Some(mut batch)) => {
                 ensure!(
                     (1..=archive.size).contains(&batch.raw_count),
                     "Pembaca arsip mengembalikan ukuran batch di luar batas."
                 );
                 self.source_succeeded = true;
+                if let Some(feed) = archive.feed {
+                    for record in &mut batch.records {
+                        record.source = feed.id.into();
+                        record.matched_by = feed.label.into();
+                    }
+                }
                 archive.offset += batch.raw_count;
                 self.save_batch(
                     batch.raw_count,
@@ -646,6 +731,7 @@ struct ActiveArchive {
     offset: usize,
     size: usize,
     reader: ArchiveReader,
+    feed: Option<Feed>,
 }
 
 fn now_ms() -> i64 {
@@ -865,6 +951,50 @@ mod tests {
         )?;
         assert_eq!(summary.status, "stopped");
         assert_eq!((summary.raw, summary.new, summary.domains), (3, 3, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_public_feeds_supply_new_candidates_while_urlscan_is_paused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("feeds.sqlite3");
+        let caches = database.with_extension("public-feeds");
+        std::fs::create_dir(&caches)?;
+        std::fs::write(
+            caches.join("judol-id.csv"),
+            "url,evidence_url\nhttps://first.example/,https://source.example/list\n",
+        )?;
+        std::fs::write(
+            caches.join("phishdestroy.csv"),
+            "url,evidence_url\nhttps://second.example/,https://source.example/report\n",
+        )?;
+        let mut store = Store::open(&database)?;
+        let future = now_ms() + HOUR_MS;
+        let cached = serde_json::json!({"refresh_at": future, "etag": null}).to_string();
+        for source in ["judol-id", "phishdestroy"] {
+            store.ingest(&[], Some((&format!("public-feed-v1:{source}"), &cached)))?;
+        }
+        store.ingest(&[], Some((URLSCAN_COOLDOWN, &future.to_string())))?;
+        drop(store);
+
+        let settings = Settings {
+            target: 20,
+            max_rows: 20,
+            pause_ms: 0,
+            ..Settings::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let first = run(settings.clone(), &database, &cancel, |_| {})?;
+        assert_eq!(
+            (first.raw, first.new, first.requests, first.crawl_requests),
+            (2, 2, 0, 0)
+        );
+        assert_eq!(first.status, "limited");
+        let rows = Store::open(&database)?.preview(first.id, 2)?;
+        assert_eq!(rows[0].candidate.source, "judol-id");
+        assert_eq!(rows[1].candidate.source, "phishdestroy");
+        let next = run(settings, &database, &cancel, |_| {})?;
+        assert_eq!((next.raw, next.new, next.requests), (0, 0, 0));
         Ok(())
     }
 }

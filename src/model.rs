@@ -12,6 +12,7 @@ pub const QUERY_LIMIT: usize = 512;
 #[serde(default)]
 pub struct Settings {
     pub use_urlscan: bool,
+    pub use_public_feeds: Option<bool>,
     pub queries: String,
     pub urlscan_page: usize,
     pub crawl_seeds: String,
@@ -34,6 +35,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             use_urlscan: true,
+            use_public_feeds: None,
             queries: signals::default_queries(),
             urlscan_page: 100,
             crawl_seeds: String::new(),
@@ -55,6 +57,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn public_feeds_enabled(&self) -> bool {
+        self.use_public_feeds.unwrap_or_else(|| {
+            self.use_urlscan && self.archive_path.trim().is_empty() && !self.has_crawl_input()
+        })
+    }
+
+    pub fn has_crawl_input(&self) -> bool {
+        self.crawl_seeds
+            .lines()
+            .map(str::trim)
+            .any(|line| !line.is_empty() && !line.starts_with('#'))
+    }
+
     pub fn urlscan_page_size(&self) -> usize {
         self.urlscan_page.min(self.batch_size)
     }
@@ -86,8 +101,11 @@ impl Settings {
     pub fn validate(&self) -> Result<()> {
         let seeds = crate::crawl::parse_seeds(&self.crawl_seeds)?;
         ensure!(
-            self.use_urlscan || !self.archive_path.trim().is_empty() || !seeds.is_empty(),
-            "Pilih urlscan, masukkan arsip lokal, atau isi URL awal crawler."
+            self.use_urlscan
+                || self.public_feeds_enabled()
+                || !self.archive_path.trim().is_empty()
+                || !seeds.is_empty(),
+            "Pilih umpan publik, urlscan, arsip lokal, atau URL awal crawler."
         );
         ensure!(
             (1..=100_000).contains(&self.target),
@@ -193,5 +211,25 @@ impl ExportFormat {
             Self::Json => "json",
             Self::Parquet => "parquet",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urlscan_only_preferences_gain_public_feeds_with_an_explicit_opt_out() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"use_urlscan":true,"target":100000}"#).unwrap();
+        assert!(settings.public_feeds_enabled());
+        let settings = Settings {
+            use_public_feeds: Some(false),
+            ..settings
+        };
+        assert!(!settings.public_feeds_enabled());
+        let settings: Settings =
+            serde_json::from_str(r#"{"use_urlscan":true,"archive_path":"archive.csv"}"#).unwrap();
+        assert!(!settings.public_feeds_enabled());
     }
 }
