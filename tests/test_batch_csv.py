@@ -210,8 +210,14 @@ def test_colab_notebook_is_valid_ipynb() -> None:
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) >= 5
 
-    # Verify all 3 pre-configured Full Colab parallel worker clones have distinct worker names & 0/3..2/3 partitions
-    expected = [(1, "colab1", "0/3"), (2, "colab2", "1/3"), (3, "colab3", "2/3")]
+    # Verify all 5 pre-configured Full Colab parallel worker clones have distinct worker names & 0/5..4/5 partitions
+    expected = [
+        (1, "colab1", "0/5"),
+        (2, "colab2", "1/5"),
+        (3, "colab3", "2/5"),
+        (4, "colab4", "3/5"),
+        (5, "colab5", "4/5"),
+    ]
     for num, wname, part in expected:
         p = root / "colab" / f"Patroli_Colab_Worker{num}.ipynb"
         assert p.exists()
@@ -221,10 +227,10 @@ def test_colab_notebook_is_valid_ipynb() -> None:
         assert f'WORKER_NAME = "{wname}"' in cfg_src
         assert f'PARTITION = "{part}"' in cfg_src
 
-    # Verify 3-way partitioning is 100% disjoint with full coverage
-    domains = [f"judol-test-{i}.xyz" for i in range(900)]
-    s0 = {d for d in domains if belongs_to_partition(d, 0, 3)}
-    s1 = {d for d in domains if belongs_to_partition(d, 1, 3)}
-    s2 = {d for d in domains if belongs_to_partition(d, 2, 3)}
-    assert s0.isdisjoint(s1) and s0.isdisjoint(s2) and s1.isdisjoint(s2)
-    assert len(s0 | s1 | s2) == 900
+    # Verify 5-way partitioning is 100% disjoint with full coverage
+    domains = [f"judol-test-{i}.xyz" for i in range(1000)]
+    buckets = [{d for d in domains if belongs_to_partition(d, k, 5)} for k in range(5)]
+    for i in range(5):
+        for j in range(i + 1, 5):
+            assert buckets[i].isdisjoint(buckets[j])
+    assert len(set().union(*buckets)) == 1000
