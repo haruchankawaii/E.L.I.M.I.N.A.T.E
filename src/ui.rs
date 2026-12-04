@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 
 use crate::engine::{self, Event, Job};
-use crate::model::{ExportFormat, RunSummary, Settings, StoredCandidate};
+use crate::model::{ExportFormat, RunSummary, Settings, StoredCandidate, URLSCAN_PAGE_LIMIT};
 use crate::store::Store;
 
 const BG: Color32 = Color32::from_rgb(15, 19, 29);
@@ -581,7 +581,7 @@ impl DesktopApp {
                 let Some((_, total)) = selected else { return };
                 ui.label(
                     RichText::new(format!(
-                        "Pratinjau {} dari {}",
+                        "Pratinjau {} dari {} URL tersimpan",
                         number(self.rows.len()),
                         number(total)
                     ))
@@ -597,7 +597,7 @@ impl DesktopApp {
                 ] {
                     if ui
                         .add_enabled(enabled, Button::new(name))
-                        .on_hover_text(format!("Ekspor {name}"))
+                        .on_hover_text(format!("Ekspor {} URL ke {name}", number(total)))
                         .clicked()
                     {
                         format = Some(kind);
@@ -837,14 +837,14 @@ impl DesktopApp {
             numeric_input(
                 ui,
                 "Target URL baru",
-                "Batas kandidat unik yang masuk ke hasil run.",
+                "Pencarian berhenti saat target, batas kerja, atau akhir sumber tercapai.",
                 &mut self.settings.target,
                 1..=100_000,
             );
             numeric_input(
                 ui,
                 "Ukuran batch",
-                "Baris per batch arsip. Permintaan urlscan dibatasi hingga 100 hasil per halaman.",
+                &format!("Baris per batch arsip. Maksimal {URLSCAN_PAGE_LIMIT} hasil per halaman urlscan."),
                 &mut self.settings.batch_size,
                 1..=4096,
             );
@@ -873,6 +873,25 @@ impl DesktopApp {
                     .speed(10.0)
                     .suffix(" ms"),
             );
+            let online_limit = self
+                .settings
+                .urlscan_page_size()
+                .saturating_mul(self.settings.max_requests)
+                .min(self.settings.max_rows);
+            if self.settings.use_urlscan
+                && self.settings.archive_path.trim().is_empty()
+                && self.settings.target > online_limit
+            {
+                ui.add_space(7.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Pengaturan ini mengizinkan hingga {} entri mentah dari urlscan. Tambahkan arsip lokal untuk mengejar target ini.",
+                        number(online_limit)
+                    ))
+                    .size(12.0)
+                    .color(AMBER),
+                );
+            }
         });
     }
 
@@ -1153,6 +1172,7 @@ fn run_status(value: &str, stopping: bool) -> (&str, Color32) {
     match value {
         "running" => ("Sedang mencari", TEAL),
         "completed" => ("Selesai", TEAL),
+        "limited" => ("Terbatas kuota", AMBER),
         "stopped" => ("Dihentikan", AMBER),
         "failed" => ("Gagal", ERROR),
         "" => ("Siap", MUTED),

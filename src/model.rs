@@ -1,6 +1,8 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub const URLSCAN_PAGE_LIMIT: usize = 100;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -40,6 +42,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn urlscan_page_size(&self) -> usize {
+        self.batch_size.min(URLSCAN_PAGE_LIMIT)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.use_urlscan || !self.archive_path.trim().is_empty(),

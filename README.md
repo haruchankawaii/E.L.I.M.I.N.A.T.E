@@ -6,6 +6,8 @@ Aplikasi desktop Rust untuk menemukan kandidat URL dari arsip publik dan memberi
 
 Buka `eliminate.exe`, atau jalankan `cargo run --release --locked` dari checkout. Jalankan pencarian dari halaman utama. Panel pengaturan menerima kueri urlscan per baris, sumber arsip lokal, target URL baru, batas baris mentah dan permintaan, ukuran batch, serta jeda antarbatch. Untuk pencarian publik, `URLSCAN_API_KEY` bersifat opsional dan dibaca dari lingkungan proses.
 
+Dengan 500 permintaan dan maksimal 100 hasil per halaman, urlscan dapat menyumbang hingga 50.000 entri mentah per run. Kuota layanan dan deduplikasi dapat mengurangi jumlah URL baru. Saat urlscan mengirim HTTP 429 dengan jeda singkat, aplikasi menunggu sesuai waktu dari layanan lalu mencoba halaman yang sama, hingga tiga kali dengan total jeda maksimal 60 detik per run. Untuk target 100.000 URL baru, gunakan arsip lokal dengan batas entri mentah yang menyisakan ruang untuk duplikat dan entri yang tersaring. [Kuota urlscan.io](https://docs.urlscan.io/pages/api-rate-limits)
+
 Untuk impor, pilih berkas `.parquet`, `.jsonl`, `.ndjson`, atau `.csv`, atau isi lokasi folder yang memuat berkas tersebut. Kolom wajib `url`. Kolom `observed_at`, `evidence_url`, dan `title` bisa disertakan bila tersedia. Shard Common Crawl memakai kolom waktu `fetch_time` dan bahasa `content_languages`. Filter bahasa dan istilah bersifat opsional. Bahasa menerima kode seperti `id` atau `ind`. Kosongkan filter bahasa jika berkas tidak memiliki metadata bahasa. [Common Crawl URL Index](https://www.commoncrawl.org/url-index)
 
 ## Riwayat dan ekspor

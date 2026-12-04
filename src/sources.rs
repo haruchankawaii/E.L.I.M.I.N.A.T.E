@@ -10,7 +10,10 @@ use parquet::arrow::{
     arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
 };
 use reqwest::blocking::Client;
-use reqwest::{StatusCode, Url, header::HeaderValue};
+use reqwest::{
+    StatusCode, Url,
+    header::{HeaderMap, HeaderValue, RETRY_AFTER},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::fmt;
@@ -148,12 +151,11 @@ impl UrlscanClient {
             .context("Permintaan ke arsip publik urlscan.io gagal")?;
         let status = response.status();
         if status != StatusCode::OK {
-            let retry_after_seconds = ["x-rate-limit-reset-after", "retry-after"]
-                .iter()
-                .find_map(|name| response.headers().get(*name)?.to_str().ok()?.parse().ok());
             return Err(UrlscanHttpError {
                 status: status.as_u16(),
-                retry_after_seconds,
+                retry_after_seconds: (status == StatusCode::TOO_MANY_REQUESTS)
+                    .then(|| quota_retry_after(response.headers(), Utc::now()))
+                    .flatten(),
             }
             .into());
         }
@@ -170,6 +172,24 @@ impl UrlscanClient {
             .context("Respons urlscan.io tidak sesuai format hasil pencarian")?;
         response.into_page(query, limit)
     }
+}
+
+fn quota_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<u64> {
+    let reset_seconds = headers
+        .get("x-rate-limit-reset-after")
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let retry_seconds = headers
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            if let Ok(seconds) = value.parse() {
+                return Some(seconds);
+            }
+            let deadline = DateTime::parse_from_rfc2822(value).ok()?;
+            let wait = (deadline.to_utc() - now).to_std().unwrap_or_default();
+            Some(wait.as_secs() + u64::from(wait.subsec_nanos() != 0))
+        });
+    reset_seconds.max(retry_seconds)
 }
 
 impl SearchResponse {
@@ -848,6 +868,27 @@ fn format_timestamp(date: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_reset_respects_the_later_header() {
+        let now = DateTime::parse_from_rfc3339("2026-12-04T08:30:00.100Z")
+            .unwrap()
+            .to_utc();
+        let mut headers = HeaderMap::new();
+        assert_eq!(quota_retry_after(&headers, now), None);
+
+        headers.insert("x-rate-limit-reset-after", HeaderValue::from_static("7"));
+        assert_eq!(quota_retry_after(&headers, now), Some(7));
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(quota_retry_after(&headers, now), Some(120));
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Fri, 04 Dec 2026 08:30:10 GMT"),
+        );
+        assert_eq!(quota_retry_after(&headers, now), Some(10));
+    }
 
     #[test]
     fn urlscan_cursor_advances_using_last_row_even_when_private_row_is_skipped() {
