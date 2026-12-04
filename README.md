@@ -1,14 +1,22 @@
 # E.L.I.M.I.N.A.T.E.
 
-Aplikasi desktop Rust untuk menemukan kandidat URL dari arsip publik dan memberi hasil yang dapat diteruskan ke validator. Pencarian online membaca indeks pemindaian publik urlscan.io. Untuk volume lebih besar, aplikasi dapat membaca shard Common Crawl URL Index atau daftar URL dari berkas lokal. URL kandidat, asal temuan, dan waktu arsip disimpan agar validator dapat menelusurinya kembali.
+Aplikasi desktop Rust untuk menemukan kandidat URL dari halaman dan arsip publik. URL, sumber, waktu pengamatan, dan alasan pencocokan disimpan untuk tahap validasi.
 
 ## Menjalankan aplikasi
 
-Buka `eliminate.exe`, atau jalankan `cargo run --release --locked` dari checkout. Jalankan pencarian dari halaman utama. Panel pengaturan menerima kueri urlscan per baris, sumber arsip lokal, target URL baru, batas baris mentah dan permintaan, ukuran batch, serta jeda antarbatch. Untuk pencarian publik, `URLSCAN_API_KEY` bersifat opsional dan dibaca dari lingkungan proses.
+Buka pintasan **E.L.I.M.I.N.A.T.E.** atau `eliminate-gui.exe` untuk menjalankan aplikasi Windows tanpa jendela terminal. Gunakan `eliminate.exe` di PowerShell untuk perintah CLI. Dari checkout, GUI juga tersedia melalui `cargo run --release --locked --bin eliminate-gui`.
 
-Dengan 500 permintaan dan maksimal 100 hasil per halaman, urlscan dapat menyumbang hingga 50.000 entri mentah per run. Kuota layanan dan deduplikasi dapat mengurangi jumlah URL baru. Saat urlscan mengirim HTTP 429 dengan jeda singkat, aplikasi menunggu sesuai waktu dari layanan lalu mencoba halaman yang sama, hingga tiga kali dengan total jeda maksimal 60 detik per run. Untuk target 100.000 URL baru, gunakan arsip lokal dengan batas entri mentah yang menyisakan ruang untuk duplikat dan entri yang tersaring. [Kuota urlscan.io](https://docs.urlscan.io/pages/api-rate-limits)
+### Sumber pencarian
 
-Untuk impor, pilih berkas `.parquet`, `.jsonl`, `.ndjson`, atau `.csv`, atau isi lokasi folder yang memuat berkas tersebut. Kolom wajib `url`. Kolom `observed_at`, `evidence_url`, dan `title` bisa disertakan bila tersedia. Shard Common Crawl memakai kolom waktu `fetch_time` dan bahasa `content_languages`. Filter bahasa dan istilah bersifat opsional. Bahasa menerima kode seperti `id` atau `ind`. Kosongkan filter bahasa jika berkas tidak memiliki metadata bahasa. [Common Crawl URL Index](https://www.commoncrawl.org/url-index)
+- **Crawler HTML dan sitemap.** Isi **URL awal** dengan halaman atau sitemap pada hostname publik yang mengizinkan crawling, satu URL per baris. Aplikasi membaca HTML, sitemap XML, dan sitemap gzip dalam batas ukuran respons. Antrean mengikuti tautan HTTP(S) pada hostname yang diaktifkan melalui URL awal. Tautan keluar dapat disimpan sebagai kandidat beserta halaman asalnya. Secara bawaan pencocokan memakai frasa spesifik pada URL, judul, atau teks tautan. Centang **Sertakan tautan keluar tanpa kecocokan frasa** untuk memperluas penemuan. [Standar robots.txt](https://www.rfc-editor.org/rfc/rfc9309.html)
+- **Arsip publik urlscan.** Katalog bawaan mencakup judol, phishing, dan penipuan. Tambahkan katalog ke kueri kustom dari Pengaturan. Kueri diambil bergiliran dengan posisi terpisah untuk setiap kueri. Ukuran halaman dibatasi oleh pengaturan halaman dan batch. `URLSCAN_API_KEY` bersifat opsional. Waktu reset kuota disimpan agar tetap berlaku setelah aplikasi dibuka lagi. [Referensi kueri](https://docs.urlscan.io/pages/search-api-reference) · [Kuota urlscan.io](https://docs.urlscan.io/pages/api-rate-limits)
+- **Arsip dan feed lokal.** Isi lokasi file atau folder `.parquet`, `.jsonl`, `.ndjson`, atau `.csv`. Format mendukung kolom wajib `url` dan kolom opsional `observed_at`, `evidence_url`, dan `title`. Shard Common Crawl memakai `fetch_time` dan `content_languages`. CSV PhishTank bisa diimpor dengan waktu `submission_time` dan bukti `phish_detail_url`. Filter bahasa dan istilah bersifat opsional. Untuk volume besar, masukkan beberapa bagian terpilih dari arsip. [Common Crawl URL Index](https://www.commoncrawl.org/url-index) · [PhishTank](https://www.phishtank.org/developer_info.php)
+
+### Mode kontinu
+
+Centang **Jalankan secara kontinu** untuk mengumpulkan kandidat sampai dihentikan. Pencarian berpindah di antara sumber yang siap, memeriksa folder arsip secara berkala, dan mengecek ulang URL awal serta sitemap yang diantrekan untuk kunjungan berkala. Crawler memakai 1–4 pekerja pada host yang berbeda, maksimal satu permintaan aktif per host, dan mengikuti `robots.txt` serta jeda dari server. Anggaran permintaan urlscan berlaku per jam dalam mode kontinu. Hasil baru tampil di pratinjau dan bisa diekspor saat pencarian berjalan.
+
+Pada run bertarget, pencarian berhenti setelah batch mencapai target atau batas asal data. Saat semua sumber hanya menyediakan entri lama, run dapat menghasilkan nol kandidat baru. Jumlah **Domain unik** memakai domain yang dapat didaftarkan dengan Public Suffix List, dihitung dari kandidat pada run tersebut. [Public Suffix List](https://publicsuffix.org/)
 
 ## Riwayat dan ekspor
 
@@ -20,10 +28,11 @@ Di riwayat, pilih run dan format **CSV**, **JSON**, atau **Parquet**. Ketiganya 
 
 ```powershell
 .\eliminate.exe discover --archive 'D:\Arsip\commoncrawl.parquet' --no-urlscan --target 100000 --max-rows 200000 --batch-size 1024 --pause-ms 25
+.\eliminate.exe discover --seeds-file 'D:\Arsip\sumber-publik.txt' --no-urlscan --continuous
 .\eliminate.exe history
 .\eliminate.exe export --run 1 --format parquet --output 'candidates.parquet'
 ```
 
-Untuk database yang terpisah, tambahkan `--database 'lokasi\discovery.sqlite3'`. Jalur arsip membaca data per batch. Akses online mematuhi kuota provider dan mencatat kegagalan per sumber. [Paginasi urlscan.io](https://docs.urlscan.io/apis/urlscan-openapi/search/searchdatasource) · [Batas permintaan](https://docs.urlscan.io/pages/api-rate-limits)
+Untuk database yang terpisah, tambahkan `--database 'lokasi\discovery.sqlite3'`. Gunakan `--seed` beberapa kali untuk memberi URL awal langsung. Di CLI, tekan Ctrl+C untuk mengakhiri mode kontinu. Pencarian berikutnya melanjutkan antrean dan posisi yang telah tersimpan.
 
 Notebook Python lama tetap tersedia sebagai benchmark pencarian. Aplikasi Rust memakai profil pencariannya sendiri dan mengeluarkan kandidat untuk ditinjau oleh validator.

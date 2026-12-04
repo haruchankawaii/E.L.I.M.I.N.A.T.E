@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -9,18 +10,21 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    crawl::{CrawlBatch, Crawler},
     model::{Candidate, RunSummary, Settings},
     sources::{ArchiveReader, UrlscanClient, UrlscanHttpError, UrlscanPage, archive_files},
-    store::Store,
+    store::{IngestStats, Store},
 };
 
 const URLSCAN_WAIT_BUDGET: Duration = Duration::from_secs(60);
 const URLSCAN_MAX_RETRIES: usize = 3;
+const URLSCAN_COOLDOWN: &str = "urlscan:paused-until-v1";
+const HOUR_MS: i64 = 3_600_000;
 
 pub enum Event {
     Update(RunSummary),
@@ -79,7 +83,7 @@ pub fn run(
         let detail = if cancel.load(Ordering::Relaxed) {
             summary.status = "stopped".into();
             "Pencarian dihentikan. Posisi terakhir tersimpan."
-        } else if summary.new >= settings.target {
+        } else if !settings.continuous && summary.new >= settings.target {
             summary.status = "completed".into();
             "Target link baru tercapai."
         } else if !discovery.source_succeeded
@@ -126,41 +130,224 @@ struct Discovery<'a, F> {
 impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
     fn collect(&mut self) -> Result<()> {
         self.claim_pending()?;
+        let crawler = Crawler::open(self.settings, &mut self.store)?;
+        if self.settings.continuous {
+            return self.collect_continuously(crawler.as_ref());
+        }
+        if let Some(crawler) = &crawler {
+            self.collect_crawler(crawler)?;
+        }
         if self.running() && self.settings.use_urlscan {
             self.collect_urlscan()?;
         }
-        let archive_path = self.settings.archive_path.trim();
-        if self.running() && !archive_path.is_empty() {
-            let files = match archive_files(Path::new(archive_path)) {
-                Ok(files) => files,
-                Err(error) => {
-                    self.source_notes.push(format!("Arsip lokal: {error:#}."));
-                    return Ok(());
+        self.collect_archives()
+    }
+
+    fn collect_archives(&mut self) -> Result<()> {
+        if !self.running() {
+            return Ok(());
+        }
+        for path in self.archive_paths() {
+            if !self.running() {
+                break;
+            }
+            if let Some(mut archive) = self.open_archive(path)? {
+                while self.running() && self.archive_step(&mut archive)? {
+                    self.pause(Duration::from_millis(self.settings.pause_ms));
                 }
-            };
-            for path in files {
-                if !self.running() {
-                    break;
-                }
-                self.collect_archive(&path)?;
             }
         }
         Ok(())
     }
 
+    fn archive_paths(&mut self) -> Vec<PathBuf> {
+        let path = self.settings.archive_path.trim();
+        if path.is_empty() {
+            return Vec::new();
+        }
+        match archive_files(Path::new(path)) {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.record_note(format!("Arsip lokal · {error:#}."));
+                Vec::new()
+            }
+        }
+    }
+
+    fn collect_crawler(&mut self, crawler: &Crawler) -> Result<()> {
+        while self.running() && self.summary.crawl_requests < self.settings.max_crawl_requests {
+            let available = self.settings.max_crawl_requests - self.summary.crawl_requests;
+            if let Some(batch) = crawler.step(&mut self.store, available)? {
+                self.record_crawl(batch)?;
+                continue;
+            }
+            let Some(due) = crawler.next_due(&self.store)? else {
+                break;
+            };
+            let delay = due.saturating_sub(now_ms());
+            if delay > 60_000 {
+                break;
+            }
+            self.pause(Duration::from_millis(delay.max(25) as u64));
+        }
+        Ok(())
+    }
+
+    fn collect_continuously(&mut self, crawler: Option<&Crawler>) -> Result<()> {
+        let client = self
+            .settings
+            .use_urlscan
+            .then(|| self.open_urlscan())
+            .flatten();
+        let mut paid_requests = 0;
+        let mut window_until = now_ms() + HOUR_MS;
+        let mut archive_files = VecDeque::new();
+        let mut archive = None;
+        let mut archive_due = 0;
+        let use_archive = !self.settings.archive_path.trim().is_empty();
+        let mut search_due = self.urlscan_cooldown()?.unwrap_or_default();
+        while self.running() {
+            let mut worked = false;
+            if let Some(crawler) = crawler
+                && let Some(batch) = crawler.step(&mut self.store, usize::MAX)?
+            {
+                self.summary.status = "running".into();
+                self.record_crawl(batch)?;
+                worked = true;
+            }
+            let now = now_ms();
+            if now >= window_until {
+                window_until = now + HOUR_MS;
+                paid_requests = 0;
+            }
+            if let Some(client) = &client
+                && self.running()
+                && now >= search_due
+                && paid_requests < self.settings.max_requests
+            {
+                let before = self.summary.requests;
+                self.summary.status = "running".into();
+                self.summary.note.clear();
+                self.collect_urlscan_pages(
+                    |query, limit, cursor| client.search(query, limit, cursor),
+                    before.saturating_add(1),
+                    false,
+                )?;
+                paid_requests += self.summary.requests - before;
+                search_due = (now_ms() + self.settings.pause_ms.max(1_000) as i64)
+                    .max(self.urlscan_cooldown()?.unwrap_or_default());
+                if paid_requests >= self.settings.max_requests {
+                    search_due = search_due.max(window_until);
+                }
+                self.store.save_run(&self.summary)?;
+                worked = true;
+            }
+            if self.running() && now >= archive_due && use_archive {
+                if archive.is_none() && archive_files.is_empty() {
+                    archive_files = self.archive_paths().into();
+                }
+                while archive.is_none()
+                    && let Some(path) = archive_files.pop_front()
+                {
+                    archive = self.open_archive(path)?;
+                }
+                if let Some(active) = &mut archive {
+                    self.summary.status = "running".into();
+                    self.summary.note = "Membaca batch arsip lokal.".into();
+                    if !self.archive_step(active)? {
+                        archive = None;
+                    }
+                    archive_due = now_ms() + self.settings.pause_ms as i64;
+                    worked = true;
+                } else {
+                    archive_due = now_ms() + 60_000;
+                }
+            }
+            if !worked && self.running() {
+                self.summary.status = "waiting".into();
+                let remaining = search_due.saturating_sub(now_ms());
+                self.summary.note = if client.is_some() && remaining > 1_000 {
+                    format!(
+                        "Permintaan urlscan berikutnya dalam {} detik. Menunggu sumber siap.",
+                        remaining.saturating_add(999) / 1_000
+                    )
+                } else {
+                    "Menunggu jadwal sumber atau arsip baru.".into()
+                };
+                (self.notify)(&self.summary);
+                let mut delay = 1_000;
+                if use_archive {
+                    delay = delay.min(archive_due.saturating_sub(now_ms()));
+                }
+                if client.is_some() {
+                    delay = delay.min(search_due.saturating_sub(now_ms()));
+                }
+                if let Some(crawler) = crawler
+                    && let Some(due) = crawler.next_due(&self.store)?
+                {
+                    delay = delay.min(due.saturating_sub(now_ms()));
+                }
+                self.pause(Duration::from_millis(delay.max(25) as u64));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_crawl(&mut self, batch: CrawlBatch) -> Result<()> {
+        self.summary.crawl_requests += batch.requests;
+        self.source_succeeded |= batch.raw_count > 0 || batch.note.is_none();
+        if let Some(note) = &batch.note {
+            self.record_note(note.clone());
+        }
+        self.summary.note = batch
+            .note
+            .unwrap_or_else(|| "Crawler sedang membaca halaman publik.".into());
+        self.add_batch_stats(batch.raw_count, batch.stats)
+    }
+
+    fn record_note(&mut self, note: String) {
+        if self.source_notes.contains(&note) {
+            return;
+        }
+        if self.source_notes.len() == 6 {
+            self.source_notes.remove(0);
+        }
+        self.source_notes.push(note);
+    }
+
     fn running(&self) -> bool {
-        self.summary.new < self.settings.target
-            && self.remaining_rows() > 0
-            && !self.cancel.load(Ordering::Relaxed)
+        !self.cancel.load(Ordering::Relaxed)
+            && (self.settings.continuous
+                || (self.summary.new < self.settings.target && self.remaining_rows() > 0))
     }
 
     fn remaining_rows(&self) -> usize {
+        if self.settings.continuous {
+            return usize::MAX;
+        }
         self.settings.max_rows.saturating_sub(self.summary.raw)
     }
 
     fn claim_pending(&mut self) -> Result<()> {
-        let remaining = self.settings.target.saturating_sub(self.summary.new);
-        self.summary.new += self.store.claim(self.summary.id, remaining)?;
+        while !self.cancel.load(Ordering::Relaxed) {
+            let remaining = if self.settings.continuous {
+                self.settings.batch_size
+            } else {
+                self.settings
+                    .target
+                    .saturating_sub(self.summary.new)
+                    .min(self.settings.batch_size)
+            };
+            if remaining == 0 {
+                break;
+            }
+            let (urls, domains) = self.store.claim(self.summary.id, remaining)?;
+            self.summary.new += urls;
+            self.summary.domains += domains;
+            if urls < remaining {
+                break;
+            }
+        }
         (self.notify)(&self.summary);
         Ok(())
     }
@@ -172,6 +359,10 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         checkpoint: (&str, &str),
     ) -> Result<()> {
         let stats = self.store.ingest(records, Some(checkpoint))?;
+        self.add_batch_stats(raw_count, stats)
+    }
+
+    fn add_batch_stats(&mut self, raw_count: usize, stats: IngestStats) -> Result<()> {
         self.summary.raw += raw_count;
         self.summary.duplicates += stats.duplicates;
         self.summary.invalid += stats.invalid;
@@ -192,19 +383,47 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
     }
 
     fn collect_urlscan(&mut self) -> Result<()> {
-        let client = match UrlscanClient::new() {
-            Ok(client) => client,
+        if let Some(until) = self.urlscan_cooldown()?.filter(|until| *until > now_ms()) {
+            self.urlscan_quota_exhausted = true;
+            self.record_note(format!(
+                "Kuota urlscan aktif lagi dalam {} detik.",
+                until.saturating_sub(now_ms()).saturating_add(999) / 1_000
+            ));
+            return Ok(());
+        }
+        if let Some(client) = self.open_urlscan() {
+            self.collect_urlscan_pages(
+                |query, limit, cursor| client.search(query, limit, cursor),
+                self.settings.max_requests,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn urlscan_cooldown(&self) -> Result<Option<i64>> {
+        Ok(self
+            .store
+            .cursor(URLSCAN_COOLDOWN)?
+            .map(|value| value.parse())
+            .transpose()?)
+    }
+
+    fn open_urlscan(&mut self) -> Option<UrlscanClient> {
+        match UrlscanClient::new() {
+            Ok(client) => Some(client),
             Err(error) => {
-                self.source_notes.push(format!("urlscan: {error:#}."));
-                return Ok(());
+                self.record_note(format!("urlscan · {error:#}."));
+                None
             }
-        };
-        self.collect_urlscan_pages(|query, limit, cursor| client.search(query, limit, cursor))
+        }
     }
 
     fn collect_urlscan_pages(
         &mut self,
         mut search: impl FnMut(&str, usize, Option<&str>) -> Result<UrlscanPage>,
+        requests_end: usize,
+        wait_for_quota: bool,
     ) -> Result<()> {
         let now = Utc::now();
         let mut searches = Vec::new();
@@ -231,10 +450,10 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         let mut wait_left = URLSCAN_WAIT_BUDGET;
         let mut retries_left = URLSCAN_MAX_RETRIES;
 
-        while self.running() && self.summary.requests < self.settings.max_requests {
+        while self.running() && self.summary.requests < requests_end {
             let mut requested = false;
             for (index, query, key, window) in &mut searches {
-                if !self.running() || self.summary.requests >= self.settings.max_requests {
+                if !self.running() || self.summary.requests >= requests_end {
                     break;
                 }
                 if window.exhausted {
@@ -248,19 +467,26 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                 let response = loop {
                     self.summary.requests += 1;
                     let response = search(&expression, limit, window.cursor.as_deref());
-                    let retry_after = response
+                    let rate_limit = response
                         .as_ref()
                         .err()
                         .and_then(|error| error.downcast_ref::<UrlscanHttpError>())
-                        .filter(|error| error.status == 429)
-                        .and_then(|error| error.retry_after_seconds)
-                        .map(|seconds| Duration::from_secs(seconds.max(1)));
-                    let Some(delay) = retry_after else {
+                        .filter(|error| error.status == 429);
+                    let Some(rate_limit) = rate_limit else {
                         break response;
                     };
-                    if retries_left == 0
+                    let seconds = rate_limit.retry_after_seconds.unwrap_or(300).max(1);
+                    let deadline = now_ms().saturating_add(
+                        i64::try_from(seconds.saturating_mul(1_000)).unwrap_or(i64::MAX),
+                    );
+                    self.store
+                        .ingest(&[], Some((URLSCAN_COOLDOWN, &deadline.to_string())))?;
+                    let delay = Duration::from_secs(seconds);
+                    if !wait_for_quota
+                        || rate_limit.retry_after_seconds.is_none()
+                        || retries_left == 0
                         || delay > wait_left
-                        || self.summary.requests >= self.settings.max_requests
+                        || self.summary.requests >= requests_end
                     {
                         break response;
                     }
@@ -283,8 +509,9 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                         let advanced =
                             page.next_cursor.is_some() && page.next_cursor != window.cursor;
                         if page.next_cursor.is_some() && !advanced {
-                            self.source_notes
-                                .push("Kursor urlscan berulang pada salah satu kueri.".into());
+                            self.record_note(
+                                "Kursor urlscan berulang pada salah satu kueri.".into(),
+                            );
                         }
                         window.cursor = page.next_cursor;
                         window.exhausted = !advanced;
@@ -293,19 +520,26 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
                     }
                     Err(error) => {
                         let detail = format!("{error:#}");
-                        self.source_notes
-                            .push(format!("urlscan: {}.", detail.trim_end_matches('.')));
+                        self.summary.note = format!("urlscan · {}.", detail.trim_end_matches('.'));
+                        self.record_note(self.summary.note.clone());
                         window.exhausted = true;
                         let status = error
                             .downcast_ref::<UrlscanHttpError>()
                             .map(|error| error.status);
                         if matches!(status, Some(401 | 403 | 429)) {
+                            if matches!(status, Some(401 | 403)) && !wait_for_quota {
+                                let deadline = now_ms() + HOUR_MS;
+                                self.store
+                                    .ingest(&[], Some((URLSCAN_COOLDOWN, &deadline.to_string())))?;
+                            }
                             self.urlscan_quota_exhausted = status == Some(429);
                             return Ok(());
                         }
                     }
                 }
-                self.pause(Duration::from_millis(self.settings.pause_ms));
+                if wait_for_quota {
+                    self.pause(Duration::from_millis(self.settings.pause_ms));
+                }
             }
             if !requested {
                 break;
@@ -314,10 +548,14 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         Ok(())
     }
 
-    fn collect_archive(&mut self, path: &Path) -> Result<()> {
-        let attributes = path
-            .metadata()
-            .with_context(|| format!("Tidak bisa membaca {}", path.display()))?;
+    fn open_archive(&mut self, path: PathBuf) -> Result<Option<ActiveArchive>> {
+        let attributes = match path.metadata() {
+            Ok(attributes) => attributes,
+            Err(error) => {
+                self.record_note(format!("Arsip {} · {error}.", path.display()));
+                return Ok(None);
+            }
+        };
         let modified = attributes
             .modified()
             .ok()
@@ -325,7 +563,7 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
             .map_or(0, |time| time.as_nanos());
         let key = serde_json::to_string(&(
             "archive-v1",
-            path,
+            &path,
             attributes.len(),
             modified,
             &self.settings.archive_languages,
@@ -334,62 +572,84 @@ impl<F: FnMut(&RunSummary)> Discovery<'_, F> {
         let offset = self.store.cursor(&key)?;
         if offset.as_deref() == Some("eof") {
             self.source_succeeded = true;
-            return Ok(());
+            return Ok(None);
         }
-        let mut offset = offset
+        let offset = offset
             .map(|value| value.parse::<usize>())
             .transpose()?
             .unwrap_or(0);
-        let mut active_size = self.settings.batch_size.min(self.remaining_rows());
-        let open = |offset, batch_size| {
-            ArchiveReader::open(
-                path,
-                offset,
-                batch_size,
-                &self.settings.archive_languages,
-                &self.settings.archive_terms,
-            )
-        };
-        let mut reader = match open(offset, active_size) {
+        let size = self.settings.batch_size.min(self.remaining_rows());
+        let reader = match ArchiveReader::open(
+            &path,
+            offset,
+            size,
+            &self.settings.archive_languages,
+            &self.settings.archive_terms,
+        ) {
             Ok(reader) => reader,
             Err(error) => {
-                self.source_notes
-                    .push(format!("Arsip {}: {error:#}.", path.display()));
-                return Ok(());
+                self.record_note(format!("Arsip {} · {error:#}.", path.display()));
+                return Ok(None);
             }
         };
-        let languages = self.settings.archive_languages.clone();
-        let terms = self.settings.archive_terms.clone();
-        while self.running() {
-            if self.remaining_rows() < active_size {
-                active_size = self.remaining_rows();
-                reader = ArchiveReader::open(path, offset, active_size, &languages, &terms)?;
+        Ok(Some(ActiveArchive {
+            path,
+            key,
+            offset,
+            size,
+            reader,
+        }))
+    }
+
+    fn archive_step(&mut self, archive: &mut ActiveArchive) -> Result<bool> {
+        if self.remaining_rows() < archive.size {
+            archive.size = self.remaining_rows();
+            archive.reader = ArchiveReader::open(
+                &archive.path,
+                archive.offset,
+                archive.size,
+                &self.settings.archive_languages,
+                &self.settings.archive_terms,
+            )?;
+        }
+        match archive.reader.next_batch() {
+            Ok(Some(batch)) => {
+                ensure!(
+                    (1..=archive.size).contains(&batch.raw_count),
+                    "Pembaca arsip mengembalikan ukuran batch di luar batas."
+                );
+                self.source_succeeded = true;
+                archive.offset += batch.raw_count;
+                self.save_batch(
+                    batch.raw_count,
+                    &batch.records,
+                    (&archive.key, &archive.offset.to_string()),
+                )?;
+                Ok(true)
             }
-            match reader.next_batch() {
-                Ok(Some(batch)) => {
-                    ensure!(
-                        (1..=active_size).contains(&batch.raw_count),
-                        "Pembaca arsip mengembalikan ukuran batch di luar batas."
-                    );
-                    self.source_succeeded = true;
-                    offset += batch.raw_count;
-                    self.save_batch(batch.raw_count, &batch.records, (&key, &offset.to_string()))?;
-                    self.pause(Duration::from_millis(self.settings.pause_ms));
-                }
-                Ok(None) => {
-                    self.source_succeeded = true;
-                    self.store.ingest(&[], Some((&key, "eof")))?;
-                    break;
-                }
-                Err(error) => {
-                    self.source_notes
-                        .push(format!("Arsip {}: {error:#}.", path.display()));
-                    break;
-                }
+            Ok(None) => {
+                self.source_succeeded = true;
+                self.store.ingest(&[], Some((&archive.key, "eof")))?;
+                Ok(false)
+            }
+            Err(error) => {
+                self.record_note(format!("Arsip {} · {error:#}.", archive.path.display()));
+                Ok(false)
             }
         }
-        Ok(())
     }
+}
+
+struct ActiveArchive {
+    path: PathBuf,
+    key: String,
+    offset: usize,
+    size: usize,
+    reader: ArchiveReader,
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -485,15 +745,19 @@ mod tests {
             progress.push((summary.requests, summary.note.clone()));
         })?;
         let mut requests = Vec::new();
-        discovery.collect_urlscan_pages(|query, limit, cursor| {
-            requests.push((query.to_owned(), limit, cursor.map(str::to_owned)));
-            match requests.len() {
-                1 => Ok(page("https://archive.example/one", Some("next"))),
-                2 => Err(rate_limited(Some(1))),
-                3 => Ok(page("https://archive.example/two", None)),
-                _ => panic!("Unexpected request"),
-            }
-        })?;
+        discovery.collect_urlscan_pages(
+            |query, limit, cursor| {
+                requests.push((query.to_owned(), limit, cursor.map(str::to_owned)));
+                match requests.len() {
+                    1 => Ok(page("https://archive.example/one", Some("next"))),
+                    2 => Err(rate_limited(Some(1))),
+                    3 => Ok(page("https://archive.example/two", None)),
+                    _ => panic!("Unexpected request"),
+                }
+            },
+            settings.max_requests,
+            true,
+        )?;
 
         assert_eq!(requests[1].2.as_deref(), Some("next"));
         assert_eq!(requests[1], requests[2]);
@@ -520,11 +784,15 @@ mod tests {
             };
             let cancel = AtomicBool::new(false);
             let mut discovery = offline_discovery(&settings, &cancel, |_| {})?;
-            discovery.collect_urlscan_pages(|_, _, cursor| match cursor {
-                None => Ok(page("https://archive.example/one", Some("next"))),
-                Some("next") => Err(rate_limited(retry_after)),
-                _ => panic!("Unexpected cursor"),
-            })?;
+            discovery.collect_urlscan_pages(
+                |_, _, cursor| match cursor {
+                    None => Ok(page("https://archive.example/one", Some("next"))),
+                    Some("next") => Err(rate_limited(retry_after)),
+                    _ => panic!("Unexpected cursor"),
+                },
+                settings.max_requests,
+                true,
+            )?;
 
             let saved = discovery
                 .store
@@ -534,6 +802,11 @@ mod tests {
             assert_eq!(window.cursor.as_deref(), Some("next"));
             assert!(!window.exhausted);
             assert!(discovery.urlscan_quota_exhausted);
+            assert!(
+                discovery
+                    .urlscan_cooldown()?
+                    .is_some_and(|until| until >= now_ms())
+            );
             assert_eq!(discovery.summary.requests, 2);
             assert_eq!((discovery.summary.raw, discovery.summary.new), (1, 1));
         }
@@ -549,11 +822,49 @@ mod tests {
                 cancel.store(true, Ordering::Relaxed);
             }
         })?;
-        discovery.collect_urlscan_pages(|_, _, _| Err(rate_limited(Some(7))))?;
+        discovery.collect_urlscan_pages(
+            |_, _, _| Err(rate_limited(Some(7))),
+            settings.max_requests,
+            true,
+        )?;
 
         assert!(cancel.load(Ordering::Relaxed));
         assert_eq!(discovery.summary.requests, 1);
         assert_eq!(discovery.summary.raw, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn continuous_ingestion_passes_per_run_target_until_cancelled() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let archive = directory.path().join("fixture.csv");
+        std::fs::write(
+            &archive,
+            "url\nhttps://sub.a.example/1\nhttps://a.example/2\nhttps://b.example/3\n",
+        )?;
+        let settings = Settings {
+            use_urlscan: false,
+            continuous: true,
+            archive_path: archive.to_string_lossy().into_owned(),
+            target: 1,
+            max_rows: 1,
+            batch_size: 1,
+            pause_ms: 0,
+            ..Settings::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let summary = run(
+            settings,
+            &directory.path().join("continuous.sqlite3"),
+            &cancel,
+            |progress| {
+                if progress.new == 3 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )?;
+        assert_eq!(summary.status, "stopped");
+        assert_eq!((summary.raw, summary.new, summary.domains), (3, 3, 2));
         Ok(())
     }
 }

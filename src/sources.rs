@@ -174,7 +174,7 @@ impl UrlscanClient {
     }
 }
 
-fn quota_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<u64> {
+pub(crate) fn quota_retry_after(headers: &HeaderMap, now: DateTime<Utc>) -> Option<u64> {
     let reset_seconds = headers
         .get("x-rate-limit-reset-after")
         .and_then(|value| value.to_str().ok()?.parse().ok());
@@ -287,10 +287,16 @@ const TIME_NAMES: &[&str] = &[
     "waktu_pindai_utc",
     "fetch_time",
     "scan_time",
+    "submission_time",
     "timestamp",
     "date",
 ];
-const EVIDENCE_NAMES: &[&str] = &["evidence_url", "url_arsip", "archive_url"];
+const EVIDENCE_NAMES: &[&str] = &[
+    "evidence_url",
+    "url_arsip",
+    "archive_url",
+    "phish_detail_url",
+];
 
 #[derive(Clone, Copy)]
 enum ArchiveFormat {
@@ -546,11 +552,17 @@ struct JsonlRow {
         alias = "waktu_pindai_utc",
         alias = "fetch_time",
         alias = "scan_time",
+        alias = "submission_time",
         alias = "timestamp",
         alias = "date"
     )]
     observed_at: Option<Value>,
-    #[serde(default, alias = "archive_url", alias = "url_arsip")]
+    #[serde(
+        default,
+        alias = "archive_url",
+        alias = "url_arsip",
+        alias = "phish_detail_url"
+    )]
     evidence_url: Option<String>,
 }
 

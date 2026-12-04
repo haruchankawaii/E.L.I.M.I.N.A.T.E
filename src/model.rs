@@ -1,13 +1,25 @@
+use std::collections::HashSet;
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-pub const URLSCAN_PAGE_LIMIT: usize = 100;
+use crate::signals;
+
+pub const URLSCAN_PAGE_LIMIT: usize = 500;
+pub const QUERY_LIMIT: usize = 512;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub use_urlscan: bool,
     pub queries: String,
+    pub urlscan_page: usize,
+    pub crawl_seeds: String,
+    pub crawl_workers: usize,
+    pub crawl_delay_ms: u64,
+    pub max_crawl_requests: usize,
+    pub crawl_all_links: bool,
+    pub continuous: bool,
     pub archive_path: String,
     pub archive_languages: String,
     pub archive_terms: String,
@@ -22,13 +34,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             use_urlscan: true,
-            queries: concat!(
-                "page.title:\"slot gacor\"\n",
-                "page.title:\"bandar togel\"\n",
-                "page.title:(\"klaim hadiah\" OR \"login palsu\")\n",
-                "task.source:(openphish OR phishtank) AND page.language:id",
-            )
-            .into(),
+            queries: signals::default_queries(),
+            urlscan_page: 100,
+            crawl_seeds: String::new(),
+            crawl_workers: 2,
+            crawl_delay_ms: 2_000,
+            max_crawl_requests: 500,
+            crawl_all_links: false,
+            continuous: false,
             archive_path: String::new(),
             archive_languages: String::new(),
             archive_terms: String::new(),
@@ -43,13 +56,38 @@ impl Default for Settings {
 
 impl Settings {
     pub fn urlscan_page_size(&self) -> usize {
-        self.batch_size.min(URLSCAN_PAGE_LIMIT)
+        self.urlscan_page.min(self.batch_size)
+    }
+
+    pub fn upgrade_catalog(&mut self) {
+        if self
+            .query_list()
+            .into_iter()
+            .eq(signals::LEGACY_QUERIES.lines())
+        {
+            self.queries = signals::default_queries();
+        }
+    }
+
+    pub fn add_default_queries(&mut self) {
+        let defaults = signals::default_queries();
+        let mut queries = self.query_list();
+        let free = QUERY_LIMIT.saturating_sub(queries.len());
+        let mut seen: HashSet<_> = queries.iter().copied().collect();
+        queries.extend(
+            defaults
+                .lines()
+                .filter(|line| seen.insert(*line))
+                .take(free),
+        );
+        self.queries = queries.join("\n");
     }
 
     pub fn validate(&self) -> Result<()> {
+        let seeds = crate::crawl::parse_seeds(&self.crawl_seeds)?;
         ensure!(
-            self.use_urlscan || !self.archive_path.trim().is_empty(),
-            "Pilih urlscan atau isi lokasi arsip lokal."
+            self.use_urlscan || !self.archive_path.trim().is_empty() || !seeds.is_empty(),
+            "Pilih urlscan, masukkan arsip lokal, atau isi URL awal crawler."
         );
         ensure!(
             (1..=100_000).contains(&self.target),
@@ -68,6 +106,22 @@ impl Settings {
             "Batas permintaan harus antara 1 dan 500."
         );
         ensure!(
+            (1..=URLSCAN_PAGE_LIMIT).contains(&self.urlscan_page),
+            "Ukuran halaman urlscan harus antara 1 dan {URLSCAN_PAGE_LIMIT}."
+        );
+        ensure!(
+            (1..=4).contains(&self.crawl_workers),
+            "Gunakan 1 sampai 4 pekerja crawler."
+        );
+        ensure!(
+            (1000..=60_000).contains(&self.crawl_delay_ms),
+            "Jeda crawler per host harus antara 1.000 dan 60.000 ms."
+        );
+        ensure!(
+            (1..=100_000).contains(&self.max_crawl_requests),
+            "Batas permintaan crawler harus antara 1 dan 100.000."
+        );
+        ensure!(
             self.pause_ms <= 5000,
             "Jeda antarbatch paling lama 5.000 ms."
         );
@@ -75,26 +129,20 @@ impl Settings {
             let queries = self.query_list();
             ensure!(!queries.is_empty(), "Isi sedikitnya satu kueri urlscan.");
             ensure!(
-                queries.len() <= 50 && queries.iter().all(|query| query.len() <= 512),
-                "Gunakan maksimal 50 kueri dengan maksimal 512 byte per kueri."
+                queries.len() <= QUERY_LIMIT && queries.iter().all(|query| query.len() <= 512),
+                "Gunakan maksimal {QUERY_LIMIT} kueri dengan maksimal 512 byte per kueri."
             );
         }
         Ok(())
     }
 
     pub fn query_list(&self) -> Vec<&str> {
-        let mut queries = Vec::new();
-        for query in self
-            .queries
+        let mut seen = HashSet::new();
+        self.queries
             .lines()
             .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            if !queries.contains(&query) {
-                queries.push(query);
-            }
-        }
-        queries
+            .filter(|query| !query.is_empty() && seen.insert(*query))
+            .collect()
     }
 }
 
@@ -124,6 +172,10 @@ pub struct RunSummary {
     pub duplicates: usize,
     pub invalid: usize,
     pub requests: usize,
+    #[serde(default)]
+    pub crawl_requests: usize,
+    #[serde(default)]
+    pub domains: usize,
     pub note: String,
 }
 

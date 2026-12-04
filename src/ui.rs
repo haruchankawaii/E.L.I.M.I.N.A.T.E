@@ -64,6 +64,8 @@ pub struct DesktopApp {
     history: Vec<RunSummary>,
     selected: Option<RunSummary>,
     rows: Vec<StoredCandidate>,
+    preview_run: Option<i64>,
+    preview_after: Instant,
     filter: String,
     visible_rows: Vec<usize>,
     export_dir: String,
@@ -77,7 +79,7 @@ impl DesktopApp {
     pub fn new(cc: &eframe::CreationContext<'_>, database: PathBuf) -> Self {
         install_theme(&cc.egui_ctx);
         let settings_path = database.with_file_name("preferences.json");
-        let (settings, preference_error) = match fs::read(&settings_path) {
+        let (mut settings, preference_error) = match fs::read(&settings_path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
                 Ok(settings) => (settings, None),
                 Err(error) => (Settings::default(), Some(error.to_string())),
@@ -87,6 +89,7 @@ impl DesktopApp {
             }
             Err(error) => (Settings::default(), Some(error.to_string())),
         };
+        settings.upgrade_catalog();
         let export_dir = database.with_file_name("exports").display().to_string();
         let mut app = Self {
             database,
@@ -99,6 +102,8 @@ impl DesktopApp {
             history: Vec::new(),
             selected: None,
             rows: Vec::new(),
+            preview_run: None,
+            preview_after: Instant::now(),
             filter: String::new(),
             visible_rows: Vec::new(),
             export_dir,
@@ -176,6 +181,7 @@ impl DesktopApp {
     }
 
     fn load_run(&mut self, run: RunSummary) {
+        self.preview_run = Some(run.id);
         let result =
             Store::open(&self.database).and_then(|store| store.preview(run.id, PREVIEW_LIMIT));
         self.selected = Some(run);
@@ -216,6 +222,11 @@ impl DesktopApp {
 
         self.view = View::Search;
         self.notice = None;
+        self.preview_run = None;
+        self.preview_after = Instant::now();
+        self.rows.clear();
+        self.visible_rows.clear();
+        self.filter.clear();
         if let Err(error) = self.save_settings() {
             self.message(
                 format!("Pencarian berjalan. Pengaturan tidak tersimpan. {error}"),
@@ -271,6 +282,8 @@ impl DesktopApp {
             }
         }
 
+        self.refresh_active_preview();
+
         if let Some(export) = &self.export {
             match export.try_recv() {
                 Ok(Ok((path, count))) => {
@@ -298,8 +311,26 @@ impl DesktopApp {
         }
     }
 
-    fn start_export(&mut self, format: ExportFormat, ctx: &egui::Context) {
-        let Some(run) = &self.selected else { return };
+    fn refresh_active_preview(&mut self) {
+        let Some(run) = self.active.as_ref().filter(|run| run.id > 0 && run.new > 0) else {
+            return;
+        };
+        if Instant::now() < self.preview_after
+            || (self.preview_run == Some(run.id) && self.rows.len() >= run.new.min(PREVIEW_LIMIT))
+        {
+            return;
+        }
+        self.preview_after = Instant::now() + Duration::from_secs(1);
+        if let Ok(rows) =
+            Store::open(&self.database).and_then(|store| store.preview(run.id, PREVIEW_LIMIT))
+        {
+            self.preview_run = Some(run.id);
+            self.rows = rows;
+            self.apply_filter();
+        }
+    }
+
+    fn start_export(&mut self, run_id: i64, format: ExportFormat, ctx: &egui::Context) {
         let directory = self.export_dir.trim();
         if directory.is_empty() {
             self.message("Masukkan folder tujuan ekspor.", true);
@@ -310,9 +341,7 @@ impl DesktopApp {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let path =
-            Path::new(directory).join(format!("eliminate-run-{}-{time}.{extension}", run.id));
-        let run_id = run.id;
+        let path = Path::new(directory).join(format!("eliminate-run-{run_id}-{time}.{extension}"));
         let database = self.database.clone();
         let context = ctx.clone();
         let (sender, receiver) = mpsc::channel();
@@ -492,10 +521,12 @@ impl DesktopApp {
             {
                 self.view = View::Settings;
             }
-            ui.label(
-                RichText::new(format!("Target {} URL baru", number(self.settings.target)))
-                    .color(MUTED),
-            );
+            let target = if self.settings.continuous {
+                "Mode kontinu".into()
+            } else {
+                format!("Target {} URL baru", number(self.settings.target))
+            };
+            ui.label(RichText::new(target).color(MUTED));
         });
         ui.add_space(5.0);
         let run = self.active.as_ref().or(self.selected.as_ref());
@@ -522,7 +553,7 @@ impl DesktopApp {
                     .on_hover_text(&run.note);
                 }
             });
-            if self.job.is_some() {
+            if self.job.is_some() && !self.settings.continuous {
                 let fraction = run.new as f32 / self.settings.target.max(1) as f32;
                 ui.add(
                     egui::ProgressBar::new(fraction)
@@ -540,11 +571,13 @@ impl DesktopApp {
     fn metrics(&self, ui: &mut Ui, run: Option<&RunSummary>) {
         let rows = [
             ("URL baru", run.map_or(0, |r| r.new), TEAL),
+            ("Domain unik", run.map_or(0, |r| r.domains), TEXT),
             ("Entri mentah", run.map_or(0, |r| r.raw), TEXT),
             ("Duplikat", run.map_or(0, |r| r.duplicates), TEXT),
-            ("Permintaan API", run.map_or(0, |r| r.requests), TEXT),
+            ("API urlscan", run.map_or(0, |r| r.requests), TEXT),
+            ("HTTP crawler", run.map_or(0, |r| r.crawl_requests), TEXT),
         ];
-        let columns = if ui.available_width() >= 500.0 { 4 } else { 2 };
+        let columns = if ui.available_width() >= 850.0 { 6 } else { 3 };
         for (index, chunk) in rows.chunks(columns).enumerate() {
             ui.columns(columns, |cells| {
                 for (cell, (label, value, color)) in cells.iter_mut().zip(chunk.iter().copied()) {
@@ -569,9 +602,10 @@ impl DesktopApp {
 
     fn results(&mut self, ui: &mut Ui) {
         let selected = self
-            .selected
+            .active
             .as_ref()
-            .filter(|run| self.job.is_none() && run.new > 0)
+            .or(self.selected.as_ref())
+            .filter(|run| run.new > 0 && self.preview_run == Some(run.id))
             .map(|run| (run.id, run.new));
         panel(12).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -587,7 +621,9 @@ impl DesktopApp {
                     ))
                     .color(MUTED),
                 )
-                .on_hover_text("Ekspor mencakup seluruh hasil run.");
+                .on_hover_text(
+                    "Ekspor mengambil semua kandidat yang tersimpan saat ekspor dimulai.",
+                );
                 ui.add_space(6.0);
                 let enabled = self.export.is_none();
                 for (name, kind) in [
@@ -613,7 +649,7 @@ impl DesktopApp {
                 let (heading, description) = if self.job.is_some() {
                     (
                         "Pencarian sedang berjalan.",
-                        "Pratinjau dan ekspor tersedia setelah run selesai.",
+                        "Kandidat muncul di sini setelah batch pertama tersimpan.",
                     )
                 } else if self.selected.is_none() {
                     (
@@ -637,7 +673,7 @@ impl DesktopApp {
                 );
             }
             if let Some(format) = format {
-                self.start_export(format, ui.ctx());
+                self.start_export(run_id, format, ui.ctx());
             }
 
             let filter_changed = ui
@@ -779,6 +815,8 @@ impl DesktopApp {
                 ui.add_space(10.0);
                 self.batch_settings(ui);
             }
+            ui.add_space(10.0);
+            self.crawler_settings(ui);
             ui.add_space(15.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.add(primary_button("Simpan pengaturan")).clicked() {
@@ -809,6 +847,12 @@ impl DesktopApp {
                 input_title(ui, "Kueri urlscan", "Satu ekspresi pencarian per baris.");
                 ui.add(TextEdit::multiline(&mut self.settings.queries).font(TextStyle::Monospace)
                     .desired_rows(5).desired_width(ui.available_width()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(format!("{} kueri aktif", self.settings.query_list().len())).size(12.0).color(MUTED));
+                    if ui.button("Tambah katalog bawaan").clicked() {
+                        self.settings.add_default_queries();
+                    }
+                });
             });
             ui.add_space(4.0);
             input_title(ui, "Arsip lokal", "Berkas atau folder Parquet, JSONL, atau CSV. Masukkan shard Parquet Common Crawl yang sudah diunduh.");
@@ -824,6 +868,25 @@ impl DesktopApp {
         });
     }
 
+    fn crawler_settings(&mut self, ui: &mut Ui) {
+        panel(16).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Crawler HTML dan sitemap").size(19.0).strong().color(TEXT));
+            input_title(ui, "URL awal", "Satu URL per baris dari host publik yang mengizinkan crawling. Tautan keluar masuk daftar kandidat.");
+            ui.add(TextEdit::multiline(&mut self.settings.crawl_seeds).font(TextStyle::Monospace).desired_rows(4)
+                .desired_width(ui.available_width()).hint_text("https://sumber.example/sitemap.xml"));
+            ui.checkbox(&mut self.settings.crawl_all_links, "Sertakan tautan keluar tanpa kecocokan frasa");
+            ui.columns(3, |columns| {
+                numeric_input(&mut columns[0], "Pekerja crawler", "Host berbeda yang boleh diproses bersamaan.", &mut self.settings.crawl_workers, 1..=4);
+                input_title(&mut columns[1], "Jeda per host", "Crawler mengikuti jeda server yang lebih panjang.");
+                columns[1].add(egui::DragValue::new(&mut self.settings.crawl_delay_ms).range(1000..=60_000).speed(50.0).suffix(" ms"));
+                columns[2].add_enabled_ui(!self.settings.continuous, |ui| {
+                    numeric_input(ui, "Batas HTTP crawler", "Jumlah permintaan pada run bertarget.", &mut self.settings.max_crawl_requests, 1..=100_000);
+                });
+            });
+        });
+    }
+
     fn batch_settings(&mut self, ui: &mut Ui) {
         panel(16).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -833,32 +896,41 @@ impl DesktopApp {
                     .strong()
                     .color(TEXT),
             );
-            ui.add_space(4.0);
-            numeric_input(
+            ui.checkbox(&mut self.settings.continuous, "Jalankan secara kontinu");
+            ui.add_enabled_ui(!self.settings.continuous, |ui| {
+                numeric_input(
                 ui,
                 "Target URL baru",
                 "Pencarian berhenti saat target, batas kerja, atau akhir sumber tercapai.",
                 &mut self.settings.target,
                 1..=100_000,
-            );
+                );
+                numeric_input(
+                    ui,
+                    "Batas entri mentah",
+                    "Pencarian berhenti setelah batch yang mencapai batas.",
+                    &mut self.settings.max_rows,
+                    1..=2_000_000,
+                );
+            });
             numeric_input(
                 ui,
                 "Ukuran batch",
-                &format!("Baris per batch arsip. Maksimal {URLSCAN_PAGE_LIMIT} hasil per halaman urlscan."),
+                "Jumlah baris per batch arsip dan batas pembacaan per halaman urlscan.",
                 &mut self.settings.batch_size,
                 1..=4096,
             );
             numeric_input(
                 ui,
-                "Batas entri mentah",
-                "Jumlah maksimum baris sumber yang dibaca.",
-                &mut self.settings.max_rows,
-                1..=2_000_000,
+                "Ukuran halaman urlscan",
+                "Batasi hasil per permintaan untuk mengendalikan ukuran respons.",
+                &mut self.settings.urlscan_page,
+                1..=URLSCAN_PAGE_LIMIT,
             );
             numeric_input(
                 ui,
                 "Batas permintaan API",
-                "Jumlah maksimum permintaan ke urlscan dalam satu run.",
+                if self.settings.continuous { "Jumlah maksimum permintaan urlscan per jam." } else { "Jumlah maksimum permintaan urlscan dalam satu run." },
                 &mut self.settings.max_requests,
                 1..=500,
             );
@@ -879,7 +951,9 @@ impl DesktopApp {
                 .saturating_mul(self.settings.max_requests)
                 .min(self.settings.max_rows);
             if self.settings.use_urlscan
+                && !self.settings.continuous
                 && self.settings.archive_path.trim().is_empty()
+                && self.settings.crawl_seeds.trim().is_empty()
                 && self.settings.target > online_limit
             {
                 ui.add_space(7.0);
@@ -1171,6 +1245,7 @@ fn run_status(value: &str, stopping: bool) -> (&str, Color32) {
     }
     match value {
         "running" => ("Sedang mencari", TEAL),
+        "waiting" => ("Menunggu sumber", AMBER),
         "completed" => ("Selesai", TEAL),
         "limited" => ("Terbatas kuota", AMBER),
         "stopped" => ("Dihentikan", AMBER),

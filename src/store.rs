@@ -12,12 +12,14 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use chrono::{SecondsFormat, Utc};
 use parquet::arrow::ArrowWriter;
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use tempfile::NamedTempFile;
 use url::Url;
 
 use crate::model::{Candidate, ExportFormat, RunSummary, StoredCandidate};
+
+mod crawl_queue;
 
 const EXPORT_BATCH_SIZE: usize = 1024;
 const EXPORT_FIELDS: [&str; 7] = [
@@ -61,6 +63,34 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS run_domains (
+    run_id INTEGER NOT NULL REFERENCES runs(id),
+    domain TEXT NOT NULL,
+    PRIMARY KEY (run_id, domain)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS run_activity (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+    domains INTEGER NOT NULL,
+    crawl_requests INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS crawl_hosts (
+    host TEXT PRIMARY KEY,
+    ready_ms INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS crawl_queue (
+    url TEXT PRIMARY KEY,
+    host TEXT NOT NULL REFERENCES crawl_hosts(host),
+    sitemap INTEGER NOT NULL,
+    periodic INTEGER NOT NULL,
+    due_ms INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS crawl_queue_ready ON crawl_queue(host, due_ms, url) WHERE due_ms IS NOT NULL;
 ";
 
 const RUN_CANDIDATES: &str = "SELECT url_key, url, source, matched_by, observed_at,
@@ -112,7 +142,8 @@ impl Store {
 
     pub fn save_run(&self, run: &RunSummary) -> Result<()> {
         // The assignment transaction is the source of truth for new_count.
-        let affected = self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        let affected = transaction.execute(
             "UPDATE runs SET status = ?2, raw = ?3, duplicates = ?4, invalid = ?5,
                 requests = ?6, note = ?7 WHERE id = ?1",
             params![
@@ -126,6 +157,16 @@ impl Store {
             ],
         )?;
         ensure!(affected == 1, "Run {} tidak ditemukan", run.id);
+        transaction.execute(
+            "INSERT INTO run_activity(run_id, domains, crawl_requests) VALUES (?1, ?2, ?3)
+              ON CONFLICT(run_id) DO UPDATE SET crawl_requests = excluded.crawl_requests",
+            params![
+                run.id,
+                i64::try_from(run.domains)?,
+                i64::try_from(run.crawl_requests)?
+            ],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -145,79 +186,75 @@ impl Store {
         candidates: &[Candidate],
         checkpoint: Option<(&str, &str)>,
     ) -> Result<IngestStats> {
-        let captured_at = timestamp();
         let transaction = self.connection.transaction()?;
-        let mut stats = IngestStats::default();
-
-        {
-            let mut insert = transaction.prepare_cached(
-                "INSERT INTO candidates
-                    (url_key, url, source, matched_by, observed_at, evidence_url, discovered_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    ON CONFLICT(url_key) DO NOTHING",
-            )?;
-
-            for candidate in candidates {
-                let Some(key) = canonical_key(&candidate.url) else {
-                    stats.invalid += 1;
-                    continue;
-                };
-
-                let inserted = insert.execute(params![
-                    key,
-                    candidate.url,
-                    candidate.source,
-                    candidate.matched_by,
-                    candidate.observed_at,
-                    candidate.evidence_url,
-                    captured_at,
-                ])?;
-                if inserted == 0 {
-                    stats.duplicates += 1;
-                }
-            }
-        }
-
+        let stats = insert_candidates(&transaction, candidates)?;
         if let Some((key, value)) = checkpoint {
-            transaction.execute(
-                "INSERT INTO checkpoints (key, value) VALUES (?1, ?2)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )?;
+            write_checkpoint(&transaction, key, value)?;
         }
 
         transaction.commit()?;
         Ok(stats)
     }
 
-    pub fn claim(&mut self, run_id: i64, limit: usize) -> Result<usize> {
+    pub fn claim(&mut self, run_id: i64, limit: usize) -> Result<(usize, usize)> {
         if limit == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
 
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let claimed = transaction.execute(
-            "UPDATE candidates SET run_id = ?1
-                WHERE id IN (
-                    SELECT id FROM candidates WHERE run_id IS NULL ORDER BY id LIMIT ?2
-                )",
-            params![run_id, i64::try_from(limit)?],
-        )?;
+        let keys = {
+            let mut statement = transaction.prepare_cached(
+                "UPDATE candidates SET run_id = ?1
+                    WHERE id IN (SELECT id FROM candidates WHERE run_id IS NULL ORDER BY id LIMIT ?2)
+                    RETURNING url_key",
+            )?;
+            statement
+                .query_map(params![run_id, i64::try_from(limit)?], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let claimed = keys.len();
+        let domains = {
+            let mut statement = transaction.prepare_cached(
+                "INSERT OR IGNORE INTO run_domains(run_id, domain) VALUES (?1, ?2)",
+            )?;
+            let mut distinct = std::collections::HashSet::new();
+            let mut count = 0;
+            for key in &keys {
+                let host = key.split('/').next().unwrap_or(key);
+                let domain = psl::domain_str(host).unwrap_or(host);
+                if distinct.insert(domain) {
+                    count += statement.execute(params![run_id, domain])?;
+                }
+            }
+            count
+        };
         let affected = transaction.execute(
             "UPDATE runs SET new_count = new_count + ?2 WHERE id = ?1",
             params![run_id, i64::try_from(claimed)?],
         )?;
         ensure!(affected == 1, "Run {run_id} tidak ditemukan");
+        if domains != 0 {
+            transaction.execute(
+                "INSERT INTO run_activity(run_id, domains, crawl_requests) VALUES (?1, ?2, 0)
+                 ON CONFLICT(run_id) DO UPDATE SET domains = run_activity.domains + excluded.domains",
+                params![run_id, i64::try_from(domains)?],
+            )?;
+        }
         transaction.commit()?;
-        Ok(claimed)
+        Ok((claimed, domains))
     }
 
     pub fn history(&self, limit: usize) -> Result<Vec<RunSummary>> {
         let mut statement = self.connection.prepare(
-            "SELECT id, started_at, status, raw, new_count, duplicates, invalid,
-                requests, note FROM runs ORDER BY id DESC LIMIT ?1",
+            "SELECT runs.id, started_at, status, raw, new_count, duplicates, invalid,
+                requests, note, COALESCE(activity.crawl_requests, 0),
+                COALESCE(activity.domains, 0) FROM runs
+                LEFT JOIN run_activity activity ON activity.run_id = runs.id
+                ORDER BY runs.id DESC LIMIT ?1",
         )?;
         let summaries = statement.query_map([i64::try_from(limit)?], |row| {
             Ok(RunSummary {
@@ -230,6 +267,8 @@ impl Store {
                 invalid: row.get(6)?,
                 requests: row.get(7)?,
                 note: row.get(8)?,
+                crawl_requests: row.get(9)?,
+                domains: row.get(10)?,
             })
         })?;
         Ok(summaries.collect::<rusqlite::Result<_>>()?)
@@ -350,6 +389,48 @@ impl Store {
         writer.close()?;
         Ok(count)
     }
+}
+
+fn insert_candidates(
+    transaction: &Transaction<'_>,
+    candidates: &[Candidate],
+) -> Result<IngestStats> {
+    let captured_at = timestamp();
+    let mut stats = IngestStats::default();
+    let mut insert = transaction.prepare_cached(
+        "INSERT INTO candidates
+            (url_key, url, source, matched_by, observed_at, evidence_url, discovered_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(url_key) DO NOTHING",
+    )?;
+    for candidate in candidates {
+        let Some(key) = canonical_key(&candidate.url) else {
+            stats.invalid += 1;
+            continue;
+        };
+        if insert.execute(params![
+            key,
+            candidate.url,
+            candidate.source,
+            candidate.matched_by,
+            candidate.observed_at,
+            candidate.evidence_url,
+            captured_at
+        ])? == 0
+        {
+            stats.duplicates += 1;
+        }
+    }
+    Ok(stats)
+}
+
+fn write_checkpoint(transaction: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    transaction.execute(
+        "INSERT INTO checkpoints (key, value) VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
 }
 
 pub fn canonical_key(original: &str) -> Option<String> {
@@ -565,14 +646,14 @@ mod tests {
             Some(("fixture", "4")),
         )?;
         assert_eq!((stats.duplicates, stats.invalid), (1, 1));
-        assert_eq!(store.claim(first.id, 1)?, 1);
+        assert_eq!(store.claim(first.id, 1)?, (1, 1));
         drop(store);
 
         let mut store = Store::open(&database)?;
         assert_eq!(store.cursor("fixture")?.as_deref(), Some("4"));
         let second = store.begin_run()?;
-        assert_eq!(store.claim(second.id, 50)?, 1);
-        assert_eq!(store.claim(second.id, 50)?, 0);
+        assert_eq!(store.claim(second.id, 50)?, (1, 1));
+        assert_eq!(store.claim(second.id, 50)?, (0, 0));
         assert_eq!(store.preview(first.id, 5)?[0].url_key, "demo.example/A");
         assert_eq!(store.preview(second.id, 5)?[0].url_key, "demo.example/B");
         assert_eq!(store.history(2)?[0].new, 1);
@@ -615,7 +696,7 @@ mod tests {
             .map(|index| candidate(&format!("https://demo.example/{index}")))
             .collect::<Vec<_>>();
         store.ingest(&rows, None)?;
-        assert_eq!(store.claim(run.id, total)?, total);
+        assert_eq!(store.claim(run.id, total)?.0, total);
         let path = directory.path().join("multiple.parquet");
         assert_eq!(store.export(run.id, ExportFormat::Parquet, &path)?, total);
         let parquet = SerializedFileReader::new(File::open(path)?)?;
