@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Patroli Crawler — Active Threat Discovery Console</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">PC</div>
+      <div>
+        <h1>PATROLI CRAWLER</h1>
+        <p class="subtitle">Hybrid RFC 6962 CT Log + Cluster Spider • Strict Multi-Signal Validator</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <span id="engineBadge" class="status-pill stopped">STOPPED</span>
+      <span id="ctBadge" class="meta-pill">CT Logs: 0</span>
+      <span id="queueBadge" class="meta-pill">Queue S1: 0 • S2: 0</span>
+      <button id="btnStart" class="btn btn-primary" type="button">Start Patrol</button>
+      <button id="btnStop" class="btn btn-danger" type="button" disabled>Stop</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi-card accent-red">
+      <div class="kpi-label">Verified Illegal</div>
+      <div class="kpi-value" id="kpiVerified">0</div>
+      <div class="kpi-sub" id="kpiIspSplit">Unblocked: 0 • Blocked ISP: 0</div>
+    </div>
+    <div class="kpi-card accent-amber">
+      <div class="kpi-label">Auto-CSV Batch (Per <span id="kpiBatchTarget">19</span> Link)</div>
+      <div class="kpi-value"><span id="kpiBatchProgress">0</span> / <span id="kpiBatchTarget2">19</span></div>
+      <div class="progress-track"><div id="batchProgressBar" class="progress-fill"></div></div>
+      <div class="kpi-sub" id="kpiBatchTotal">0 file CSV batch terbentuk</div>
+    </div>
+    <div class="kpi-card accent-cyan">
+      <div class="kpi-label">Needs Review (Stage 2)</div>
+      <div class="kpi-value" id="kpiReview">0</div>
+      <div class="kpi-sub">Kasus skor abu-abu / JS-cloaking</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">CT Certificates Scanned</div>
+      <div class="kpi-value" id="kpiCtScanned">0</div>
+      <div class="kpi-sub" id="kpiCtMatched">Kandidat cocok: 0</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Active Crawls (S1 / S2)</div>
+      <div class="kpi-value" id="kpiCrawled">0 / 0</div>
+      <div class="kpi-sub" id="kpiBenign">Benign tersaring: 0</div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="panel main-panel">
+      <div class="panel-header">
+        <div class="tabs" id="verdictTabs">
+          <button class="tab active" data-verdict="VERIFIED_ILLEGAL" type="button">Verified Illegal</button>
+          <button class="tab" data-verdict="NEEDS_REVIEW" type="button">Needs Review</button>
+          <button class="tab" data-verdict="" type="button">Semua Temuan</button>
+        </div>
+        <div class="toolbar">
+          <select id="filterCategory" aria-label="Filter kategori">
+            <option value="">Semua Kategori</option>
+            <option value="JUDOL">JUDOL</option>
+            <option value="SISIPAN_JUDOL">SISIPAN_JUDOL (.go.id/.ac.id)</option>
+            <option value="PHISHING_SCAM">PHISHING_SCAM</option>
+            <option value="APK_SCAM">APK_SCAM</option>
+          </select>
+          <select id="filterIsp" aria-label="Filter status ISP">
+            <option value="">Semua Status ISP</option>
+            <option value="ACTIVE_UNBLOCKED">ACTIVE / UNBLOCKED</option>
+            <option value="BLOCKED_BY_ISP">BLOCKED BY ISP</option>
+          </select>
+          <input id="filterSearch" type="search" placeholder="Cari domain / URL / judul..." />
+          <button id="btnRefresh" class="btn btn-secondary" type="button">Refresh</button>
+          <a id="btnExportCsv" class="btn btn-secondary" href="/api/export/stream?fmt=csv&verdict=VERIFIED_ILLEGAL">Export All CSV</a>
+          <a id="btnExportJsonl" class="btn btn-secondary" href="/api/export/stream?fmt=jsonl&verdict=VERIFIED_ILLEGAL">JSONL</a>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>ID</th>
+              <th>Skor &amp; Status</th>
+              <th>Kategori</th>
+              <th>Domain &amp; URL</th>
+              <th>Status ISP</th>
+              <th>Bukti</th>
+              <th>CSV Batch</th>
+              <th>Aksi</th>
+            </tr>
+          </thead>
+          <tbody id="findingsBody">
+            <tr><td colspan="8" class="empty-cell">Belum ada temuan. Klik "Start Patrol" atau masukkan seed URL manual.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="panel-footer">
+        <span id="tableMeta" class="muted">Menampilkan 0 baris</span>
+        <button id="btnLoadMore" class="btn btn-secondary" type="button" hidden>Muat Baris Lebih Lama</button>
+      </div>
+    </section>
+
+    <aside class="side-rail">
+      <section class="panel">
+        <div class="panel-header compact">
+          <h2>Auto-CSV Batches (Per 19 Link)</h2>
+          <button id="btnFlushBatch" class="btn btn-xs" type="button" title="Konversi sisa link yang belum genap 19 menjadi CSV sekarang">Flush Sisa</button>
+        </div>
+        <div id="batchesList" class="batches-list">
+          <div class="empty-cell">Belum ada batch CSV. File otomatis dibuat setiap 19 link ilegal tervalidasi.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header compact">
+          <h2>Manual Seed Injector</h2>
+        </div>
+        <div class="seed-box">
+          <textarea id="seedInput" rows="4" placeholder="Paste 1 URL/domain per baris (contoh: portal .go.id/.ac.id, shortlink heylink/bit.ly, atau domain mencurigakan)..."></textarea>
+          <div class="seed-actions">
+            <label class="checkbox-inline">
+              <input id="seedForceBrowser" type="checkbox" /> Paksa Stage 2 Screenshot
+            </label>
+            <button id="btnInjectSeeds" class="btn btn-primary btn-sm" type="button">Inject &amp; Crawl</button>
+          </div>
+          <div id="seedFeedback" class="muted small"></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header compact">
+          <h2>Live Activity Stream (SSE)</h2>
+        </div>
+        <div id="eventLog" class="event-log"></div>
+      </section>
+    </aside>
+  </main>
+
+  <div id="detailModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="modalTitle">Inspeksi Bukti Temuan</h2>
+          <div id="modalSubtitle" class="muted small"></div>
+        </div>
+        <button id="btnCloseModal" class="btn btn-xs" type="button">Tutup</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div class="modal-footer">
+        <div class="modal-footer-left">
+          <button id="btnConfirmIllegal" class="btn btn-primary btn-sm" type="button">Confirm Illegal</button>
+          <button id="btnMarkFp" class="btn btn-danger btn-sm" type="button">Mark False Positive</button>
+          <button id="btnCaptureShot" class="btn btn-secondary btn-sm" type="button">Capture Screenshot Now</button>
+        </div>
+        <button id="btnCopyUrl" class="btn btn-secondary btn-sm" type="button">Copy URL</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

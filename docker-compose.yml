@@ -1,0 +1,17 @@
+services:
+  patroli-crawler:
+    build: .
+    container_name: patroli-crawler
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PATROLI_DATA_DIR=/app/data
+      - PATROLI_AUTO_CSV_BATCH_SIZE=19
+      - PATROLI_HTTP_WORKERS=150
+      - PATROLI_BROWSER_WORKERS=2
