@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
     self, Align, Button, Color32, FontData, FontFamily, FontId, Frame, Label, Layout, Margin,
@@ -26,6 +26,7 @@ const TEAL: Color32 = Color32::from_rgb(113, 228, 200);
 const ERROR: Color32 = Color32::from_rgb(255, 164, 167);
 const AMBER: Color32 = Color32::from_rgb(247, 204, 132);
 const PREVIEW_LIMIT: usize = 250;
+const CANDIDATE_ROW_HEIGHT: f32 = 34.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -66,8 +67,10 @@ pub struct DesktopApp {
     filter: String,
     visible_rows: Vec<usize>,
     export_dir: String,
+    show_export_dir: bool,
     export: Option<Receiver<ExportResult>>,
     notice: Option<Notice>,
+    clipboard_feedback: Option<(&'static str, Instant)>,
 }
 
 impl DesktopApp {
@@ -99,8 +102,10 @@ impl DesktopApp {
             filter: String::new(),
             visible_rows: Vec::new(),
             export_dir,
+            show_export_dir: false,
             export: None,
             notice: None,
+            clipboard_feedback: None,
         };
         if let Some(error) = preference_error {
             app.message(
@@ -118,6 +123,12 @@ impl DesktopApp {
             error,
             path: None,
         });
+    }
+
+    fn copy_text(&mut self, context: &egui::Context, text: String, feedback: &'static str) {
+        context.copy_text(text);
+        self.clipboard_feedback = Some((feedback, Instant::now() + Duration::from_secs(3)));
+        context.request_repaint();
     }
 
     fn save_settings(&self) -> Result<(), String> {
@@ -220,6 +231,15 @@ impl DesktopApp {
     }
 
     fn tick(&mut self, context: &egui::Context) {
+        if let Some((_, deadline)) = self.clipboard_feedback {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.clipboard_feedback = None;
+            } else {
+                context.request_repaint_after(remaining);
+            }
+        }
+
         for _ in 0..96 {
             let Some(job) = &self.job else { break };
             match job.events.try_recv() {
@@ -332,7 +352,9 @@ impl DesktopApp {
                 });
             },
             |ui| {
-                let (status, color) = if self.stopping {
+                let (status, color) = if let Some((feedback, _)) = self.clipboard_feedback {
+                    (feedback, TEAL)
+                } else if self.stopping {
                     ("Menghentikan", AMBER)
                 } else if self.job.is_some() {
                     ("Pencarian aktif", TEAL)
@@ -381,7 +403,7 @@ impl DesktopApp {
                 .on_hover_text(&database)
                 .clicked()
             {
-                ui.ctx().copy_text(database);
+                self.copy_text(ui.ctx(), database, "Lokasi database disalin");
             }
             ui.label(RichText::new("Penyimpanan lokal").color(MUTED).size(12.0));
         });
@@ -404,7 +426,8 @@ impl DesktopApp {
         let Some(notice) = &self.notice else { return };
         let tint = if notice.error { ERROR } else { TEAL };
         let mut dismiss = false;
-        panel(12)
+        let mut copy_path = None;
+        panel(8)
             .stroke(Stroke::new(1.0, tint.gamma_multiply(0.52)))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -416,11 +439,16 @@ impl DesktopApp {
                         if let Some(path) = &notice.path {
                             let path = path.display().to_string();
                             if ui.button("Salin lokasi").on_hover_text(&path).clicked() {
-                                ui.ctx().copy_text(path);
+                                copy_path = Some(path);
                             }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(Label::new(RichText::new(&notice.text).color(tint)).wrap());
+                            ui.add(
+                                Label::new(RichText::new(&notice.text).color(tint))
+                                    .truncate()
+                                    .selectable(true),
+                            )
+                            .on_hover_text(&notice.text);
                         });
                     });
                 });
@@ -428,17 +456,16 @@ impl DesktopApp {
         if dismiss {
             self.notice = None;
         }
-        ui.add_space(12.0);
+        if let Some(path) = copy_path {
+            self.copy_text(ui.ctx(), path, "Lokasi ekspor disalin");
+        }
+        ui.add_space(5.0);
     }
 
     fn search(&mut self, ui: &mut Ui) {
-        title(
-            ui,
-            "Penemuan URL",
-            "Kumpulkan kandidat baru untuk diteruskan ke validator.",
-        );
-        ui.add_space(13.0);
         ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Penemuan URL").size(24.0).strong());
+            ui.add_space(6.0);
             if self.job.is_some() {
                 if ui
                     .add_enabled(
@@ -470,46 +497,43 @@ impl DesktopApp {
                     .color(MUTED),
             );
         });
-        ui.add_space(16.0);
-        self.notice(ui);
-
+        ui.add_space(5.0);
         let run = self.active.as_ref().or(self.selected.as_ref());
         self.metrics(ui, run);
         if let Some(run) = run {
-            ui.add_space(12.0);
-            panel(15).show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
                 let (label, color) = run_status(&run.status, self.stopping);
-                ui.horizontal_wrapped(|ui| {
-                    status_dot(ui, label, color);
-                    if run.id > 0 {
-                        ui.label(RichText::new(format!("Run #{}", run.id)).color(MUTED));
-                    }
-                    if run.invalid > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} format URL tidak valid",
-                                number(run.invalid)
-                            ))
+                status_dot(ui, label, color);
+                if run.id > 0 {
+                    ui.label(RichText::new(format!("Run #{}", run.id)).color(MUTED));
+                }
+                if run.invalid > 0 {
+                    ui.label(
+                        RichText::new(format!("{} format URL tidak valid", number(run.invalid)))
                             .color(MUTED),
-                        );
-                    }
-                });
-                if self.job.is_some() {
-                    let fraction = run.new as f32 / self.settings.target.max(1) as f32;
-                    ui.add(
-                        egui::ProgressBar::new(fraction)
-                            .fill(ACCENT)
-                            .desired_width(ui.available_width()),
                     );
                 }
                 if !run.note.is_empty() {
-                    ui.label(RichText::new(&run.note).color(MUTED));
+                    ui.add(
+                        Label::new(RichText::new(&run.note).color(MUTED))
+                            .truncate()
+                            .selectable(true),
+                    )
+                    .on_hover_text(&run.note);
                 }
             });
+            if self.job.is_some() {
+                let fraction = run.new as f32 / self.settings.target.max(1) as f32;
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .fill(ACCENT)
+                        .desired_height(5.0),
+                );
+            }
         }
 
-        ui.add_space(16.0);
+        ui.add_space(5.0);
+        self.notice(ui);
         self.results(ui);
     }
 
@@ -520,16 +544,17 @@ impl DesktopApp {
             ("Duplikat", run.map_or(0, |r| r.duplicates), TEXT),
             ("Permintaan API", run.map_or(0, |r| r.requests), TEXT),
         ];
-        let columns = if ui.available_width() >= 650.0 { 4 } else { 2 };
+        let columns = if ui.available_width() >= 500.0 { 4 } else { 2 };
         for (index, chunk) in rows.chunks(columns).enumerate() {
             ui.columns(columns, |cells| {
                 for (cell, (label, value, color)) in cells.iter_mut().zip(chunk.iter().copied()) {
-                    panel(14).show(cell, |ui| {
+                    panel(8).show(cell, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new(label).size(12.5).color(MUTED));
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new(label).size(12.0).color(MUTED));
                         ui.label(
                             RichText::new(number(value))
-                                .size(28.0)
+                                .size(21.0)
                                 .strong()
                                 .color(color),
                         );
@@ -543,53 +568,27 @@ impl DesktopApp {
     }
 
     fn results(&mut self, ui: &mut Ui) {
-        panel(16).show(ui, |ui| {
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|run| self.job.is_none() && run.new > 0)
+            .map(|run| (run.id, run.new));
+        panel(12).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new("Kandidat URL")
-                    .size(19.0)
-                    .strong()
-                    .color(TEXT),
-            );
-
-            if self.job.is_some() {
-                empty(
-                    ui,
-                    "Pencarian sedang berjalan.",
-                    "Pratinjau dan ekspor tersedia setelah run selesai.",
-                );
-                return;
-            }
-            let Some(run) = &self.selected else {
-                empty(
-                    ui,
-                    "Belum ada hasil",
-                    "Mulai pencarian untuk mengumpulkan kandidat dari sumber yang kamu pilih.",
-                );
-                return;
-            };
-            if run.new == 0 {
-                empty(
-                    ui,
-                    "Tidak ada URL baru pada run ini",
-                    "Jumlah entri yang dibaca dan status sumber tersedia di ringkasan run.",
-                );
-                return;
-            }
-
-            let total = run.new;
-            let read = self.rows.len();
-            ui.label(
-                RichText::new(format!(
-                    "Pratinjau {} dari {} URL. Ekspor mencakup seluruh hasil run.",
-                    number(read),
-                    number(total)
-                ))
-                .color(MUTED),
-            );
             let mut format = None;
-            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Kandidat URL").size(19.0).strong());
+                let Some((_, total)) = selected else { return };
+                ui.label(
+                    RichText::new(format!(
+                        "Pratinjau {} dari {}",
+                        number(self.rows.len()),
+                        number(total)
+                    ))
+                    .color(MUTED),
+                )
+                .on_hover_text("Ekspor mencakup seluruh hasil run.");
+                ui.add_space(6.0);
                 let enabled = self.export.is_none();
                 for (name, kind) in [
                     ("CSV", ExportFormat::Csv),
@@ -607,94 +606,157 @@ impl DesktopApp {
                 if !enabled {
                     ui.label(RichText::new("Mengekspor…").color(TEAL));
                 }
+                ui.toggle_value(&mut self.show_export_dir, "Folder ekspor");
             });
-            ui.collapsing("Folder ekspor", |ui| {
+
+            let Some((run_id, _)) = selected else {
+                let (heading, description) = if self.job.is_some() {
+                    (
+                        "Pencarian sedang berjalan.",
+                        "Pratinjau dan ekspor tersedia setelah run selesai.",
+                    )
+                } else if self.selected.is_none() {
+                    (
+                        "Belum ada hasil",
+                        "Mulai pencarian untuk mengumpulkan kandidat dari sumber yang kamu pilih.",
+                    )
+                } else {
+                    (
+                        "Tidak ada URL baru pada run ini",
+                        "Jumlah entri yang dibaca dan status sumber tersedia di ringkasan run.",
+                    )
+                };
+                empty(ui, heading, description);
+                return;
+            };
+            if self.show_export_dir {
                 ui.add(
                     TextEdit::singleline(&mut self.export_dir)
                         .desired_width(ui.available_width())
                         .hint_text("Folder tujuan"),
                 );
-            });
+            }
             if let Some(format) = format {
                 self.start_export(format, ui.ctx());
             }
 
-            ui.add_space(5.0);
-            if ui
+            let filter_changed = ui
                 .add(
                     TextEdit::singleline(&mut self.filter)
                         .desired_width(ui.available_width())
                         .hint_text("Saring pratinjau berdasarkan URL atau sumber"),
                 )
-                .changed()
-            {
+                .changed();
+            if filter_changed {
                 self.apply_filter();
             }
-            ui.add_space(5.0);
             if self.visible_rows.is_empty() {
                 ui.label(RichText::new("Pratinjau tidak memuat hasil yang cocok.").color(MUTED));
                 return;
             }
-            self.result_table(ui);
+            self.result_table(ui, run_id, filter_changed);
         });
     }
 
-    fn result_table(&self, ui: &mut Ui) {
-        let wide = ui.available_width() >= 590.0;
-        let source_width = if wide { 150.0 } else { 0.0 };
-        let actions = 144.0;
-        let url_width = (ui.available_width() - source_width - actions - 25.0).max(80.0);
-        ui.horizontal(|ui| {
-            column_label(ui, url_width, "URL", MUTED);
-            if wide {
-                column_label(ui, source_width, "Sumber", MUTED);
-            }
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt("candidate-preview")
-            .max_height(300.0)
-            .auto_shrink([false, true])
-            .show_rows(ui, 32.0, self.visible_rows.len(), |ui, range| {
-                for index in range {
-                    let row = &self.rows[self.visible_rows[index]];
-                    let candidate = &row.candidate;
-                    ui.push_id(index, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 32.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                let detail = format!(
-                                    "{}\n{}\n{}",
-                                    candidate.url,
-                                    candidate.source,
-                                    candidate
-                                        .observed_at
-                                        .as_deref()
-                                        .unwrap_or(&row.discovered_at)
-                                );
-                                column_label(ui, url_width, &candidate.url, TEXT)
-                                    .on_hover_text(detail);
-                                if wide {
-                                    column_label(ui, source_width, &candidate.source, MUTED);
-                                }
-                                if ui.button("Salin URL").clicked() {
-                                    ui.ctx().copy_text(candidate.url.clone());
-                                }
-                                if let Some(evidence) = &candidate.evidence_url {
-                                    if ui
-                                        .button("Arsip")
-                                        .on_hover_text("Salin tautan arsip")
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(evidence.clone());
-                                    }
-                                }
-                            },
-                        );
-                    });
+    fn result_table(&mut self, ui: &mut Ui, run_id: i64, reset_scroll: bool) {
+        let mut copied = None;
+        ui.scope(|ui| {
+            ui.spacing_mut().scroll.floating = false;
+            ui.spacing_mut().scroll.bar_width = 10.0;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let width = ui.available_width() - ui.spacing().scroll.allocated_width();
+            let source_width = if width >= 490.0 { 132.0 } else { 0.0 };
+            let actions_width = 173.0;
+            let columns = if source_width > 0.0 { 3.0 } else { 2.0 };
+            let url_width = (width
+                - source_width
+                - actions_width
+                - (columns - 1.0) * ui.spacing().item_spacing.x)
+                .max(72.0);
+            ui.horizontal(|ui| {
+                column_label(ui, url_width, "URL", MUTED);
+                if source_width > 0.0 {
+                    column_label(ui, source_width, "Sumber", MUTED);
                 }
+                column_label(ui, actions_width, "Tindakan", MUTED);
             });
+            ui.separator();
+
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt(("candidate-list", run_id))
+                .max_height(ui.available_height().max(CANDIDATE_ROW_HEIGHT))
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
+            if reset_scroll {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show_rows(
+                ui,
+                CANDIDATE_ROW_HEIGHT,
+                self.visible_rows.len(),
+                |ui, range| {
+                    for index in range {
+                        let row = &self.rows[self.visible_rows[index]];
+                        let candidate = &row.candidate;
+                        ui.push_id(&row.url_key, |ui| {
+                            let row_size = vec2(ui.available_width(), CANDIDATE_ROW_HEIGHT);
+                            if index.is_multiple_of(2) {
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_size(ui.next_widget_position(), row_size),
+                                    4,
+                                    CHROME,
+                                );
+                            }
+                            ui.allocate_ui_with_layout(
+                                row_size,
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let mut url = candidate.url.as_str();
+                                    ui.add_sized(
+                                        [url_width, 28.0],
+                                        TextEdit::singleline(&mut url)
+                                            .id_salt("url")
+                                            .frame(Frame::NONE)
+                                            .font(TextStyle::Monospace)
+                                            .margin(Margin::symmetric(5, 3))
+                                            .desired_width(url_width),
+                                    )
+                                    .on_hover_text_at_pointer(&candidate.url);
+                                    if source_width > 0.0 {
+                                        column_label(ui, source_width, &candidate.source, MUTED)
+                                            .on_hover_text(format!(
+                                                "{}\n{}",
+                                                candidate.source,
+                                                candidate
+                                                    .observed_at
+                                                    .as_deref()
+                                                    .unwrap_or(&row.discovered_at)
+                                            ));
+                                    }
+                                    if ui.button("Salin URL").clicked() {
+                                        copied = Some((candidate.url.clone(), "URL disalin"));
+                                    }
+                                    if let Some(evidence) = &candidate.evidence_url {
+                                        if ui
+                                            .button("Salin arsip")
+                                            .on_hover_text("Salin tautan arsip")
+                                            .clicked()
+                                        {
+                                            copied =
+                                                Some((evidence.clone(), "Tautan arsip disalin"));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    }
+                },
+            );
+        });
+        if let Some((text, feedback)) = copied {
+            self.copy_text(ui.ctx(), text, feedback);
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui) {
@@ -935,15 +997,20 @@ impl eframe::App for DesktopApp {
                     .fill(BG)
                     .inner_margin(Margin::symmetric(if compact { 13 } else { 25 }, 20)),
             )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt(self.view.label())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match self.view {
-                        View::Search => self.search(ui),
-                        View::Settings => self.settings(ui),
-                        View::History => self.history_view(ui),
-                    });
+            .show(ui, |ui| match self.view {
+                View::Search => self.search(ui),
+                View::Settings | View::History => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.view.label())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.view == View::Settings {
+                                self.settings(ui);
+                            } else {
+                                self.history_view(ui);
+                            }
+                        });
+                }
             });
     }
 }
@@ -1060,10 +1127,12 @@ fn empty(ui: &mut Ui, heading: &str, description: &str) {
 }
 
 fn column_label(ui: &mut Ui, width: f32, value: &str, color: Color32) -> egui::Response {
-    ui.add_sized(
-        [width, 24.0],
-        Label::new(RichText::new(value).color(color).size(12.5)).truncate(),
+    ui.allocate_ui_with_layout(
+        vec2(width, 24.0),
+        Layout::left_to_right(Align::Center),
+        |ui| ui.add(Label::new(RichText::new(value).color(color).size(12.5)).truncate()),
     )
+    .inner
 }
 
 fn status_dot(ui: &mut Ui, label: &str, color: Color32) {
