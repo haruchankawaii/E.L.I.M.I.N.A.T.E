@@ -191,6 +191,21 @@ uv run patroli export --out data/exports/semua_ilegal.jsonl --fmt jsonl --verdic
 uv run patroli export --flush-batch
 ```
 
+#### f. Perintah Hackathon 303 (OSINT Enrichment, Klasterisasi, Dossier, Abuse Report, & Verifikasi Takedown)
+```bash
+# 1. Impor & perkaya OSINT dari ratusan CSV/ZIP yang sudah ada (Lokal + Colab Drive) lalu langsung buat laporan
+uv run patroli enrich-csv data/exports "G:\My Drive\PatroliCrawler\zips" --max-domains 500 --report-out data/reports
+
+# 2. Bangun / perbarui klaster korelasi jaringan (tracker, WA/TG/LiveChat, cert, favicon, tema, origin IP non-CDN)
+uv run patroli cluster
+
+# 3. Buat Dossier per Klaster (MD/JSON/HTML) + Draft Abuse Report (Registrar RDAP, Hosting/CDN, Komdigi)
+uv run patroli report --out data/reports --top-clusters 40
+
+# 4. Cek ulang pasif domain tervalidasi untuk membuktikan Takedown Terverifikasi (before vs after)
+uv run patroli verify-takedown --limit 200 --out data/reports
+```
+
 ---
 
 ## Struktur File Output & Auto-CSV 19 Link

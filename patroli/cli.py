@@ -13,9 +13,15 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
+from patroli.clustering import build_clusters
 from patroli.config import Settings
 from patroli.engine import PatrolOrchestrator
 from patroli.exporter import BatchCSVExporter, merge_and_deduplicate_exports
+from patroli.reporting import (
+    enrich_existing_exports,
+    generate_hackathon_reports,
+    verify_takedowns,
+)
 from patroli.security import parse_partition_spec
 from patroli.storage import PatroliStorage
 from patroli.web.app import create_app
@@ -312,6 +318,124 @@ def merge_exports(
         f"[bold green]Selesai menggabungkan![/bold green] "
         f"Unik: [bold]{unique_count:,}[/bold] link | Duplikat dibuang: [yellow]{dup_count:,}[/yellow] -> {out.resolve()}"
     )
+
+
+@app.command()
+def cluster(
+    include_review: bool = typer.Option(False, "--include-review", help="Ikutkan temuan NEEDS_REVIEW dalam korelasi klaster."),
+    data_dir: Path = typer.Option(Path("data"), "--data-dir"),
+) -> None:
+    """Jalankan Cluster Correlation Engine (tracker, WA/TG/LiveChat, cert, favicon, tema, origin IP non-CDN)."""
+    settings = _build_settings(data_dir=data_dir)
+    storage = PatroliStorage(settings.db_path)
+    try:
+        res = build_clusters(storage, include_needs_review=include_review)
+        console.print(
+            f"[bold green]Korelasi Klaster Selesai:[/bold green] "
+            f"{res['total_findings_analyzed']:,} temuan -> [bold]{res['clusters_total']:,}[/bold] klaster "
+            f"([bold yellow]{res['multi_domain_clusters']}[/bold yellow] klaster multi-domain)"
+        )
+        if res["top_clusters"]:
+            t = Table(title="Top Operator Clusters (Hackathon 303)")
+            t.add_column("Cluster")
+            t.add_column("Category")
+            t.add_column("Domains", justify="right")
+            t.add_column("URLs", justify="right")
+            t.add_column("Shared Pivots")
+            t.add_column("Payment / Contacts")
+            for c in res["top_clusters"][:15]:
+                piv = ", ".join(c["shared_pivots"][:2]) or "-"
+                pay = ", ".join((c["shared_payment_rails"][:3] + c["shared_contacts"][:2])) or "-"
+                t.add_row(c["cluster_id"], c["primary_category"], str(c["domain_count"]), str(c["finding_count"]), piv, pay)
+            console.print(t)
+    finally:
+        storage.close()
+
+
+@app.command()
+def report(
+    out: Path = typer.Option(Path("data/reports"), "--out", "-o", help="Direktori output dossier & abuse reports."),
+    top_clusters: int = typer.Option(40, "--top-clusters", help="Jumlah klaster teratas yang dibuatkan dossier MD/JSON."),
+    no_rebuild: bool = typer.Option(False, "--no-rebuild", help="Gunakan klaster yang sudah tersimpan tanpa rebuild."),
+    data_dir: Path = typer.Option(Path("data"), "--data-dir"),
+) -> None:
+    """Buat Dossier per Klaster (MD/JSON/HTML) + Draft Abuse Reports (Registrar, Hosting/CDN, Komdigi)."""
+    settings = _build_settings(data_dir=data_dir)
+    storage = PatroliStorage(settings.db_path)
+    try:
+        res = generate_hackathon_reports(
+            storage,
+            out,
+            top_clusters=top_clusters,
+            rebuild_clusters=not no_rebuild,
+        )
+        console.print(
+            f"[bold green]Laporan Hackathon 303 Selesai![/bold green]\n"
+            f"- Verified Findings : {res['verified_findings_total']:,}\n"
+            f"- Dossier Klaster   : {res['clusters_reported']} ({res['multi_domain_clusters']} multi-domain)\n"
+            f"- Siap Lapor Komdigi: {res['unblocked_for_komdigi']:,} URL ACTIVE_UNBLOCKED\n"
+            f"- Target Registrar  : {res['registrar_abuse_targets']} | Hosting/CDN: {res['hosting_abuse_targets']}\n"
+            f"- HTML Index        : {res['index_html']}\n"
+            f"- Ringkasan MD      : {res['summary_md']}"
+        )
+    finally:
+        storage.close()
+
+
+@app.command("verify-takedown")
+def verify_takedown_cmd(
+    limit: int = typer.Option(200, "--limit", help="Maksimal jumlah domain unik yang diperiksa ulang."),
+    concurrency: int = typer.Option(30, "--concurrency"),
+    out: Path = typer.Option(Path("data/reports"), "--out", "-o", help="Direktori output laporan verifikasi takedown."),
+    proxy: Optional[str] = typer.Option(None, "--proxy"),
+    data_dir: Path = typer.Option(Path("data"), "--data-dir"),
+) -> None:
+    """Cek ulang pasif domain tervalidasi untuk mendokumentasikan Takedown Terverifikasi (before vs after)."""
+    settings = _build_settings(data_dir=data_dir, proxy=proxy)
+    storage = PatroliStorage(settings.db_path)
+    try:
+        res = asyncio.run(
+            verify_takedowns(settings, storage, limit=limit, concurrency=concurrency, output_dir=out)
+        )
+        console.print(
+            f"[bold green]Verifikasi Takedown Selesai:[/bold green] "
+            f"Diperiksa={res['checked_total']} | [bold cyan]Takedown Terverifikasi={res['taken_down_verified']}[/bold cyan] | "
+            f"Masih Aktif={res['still_active']}\n"
+            f"Breakdown: {res['breakdown']}"
+        )
+        if res["reports"]:
+            console.print(f"Laporan MD : {res['reports']['md']}\nLaporan CSV: {res['reports']['csv']}")
+    finally:
+        storage.close()
+
+
+@app.command("enrich-csv")
+def enrich_csv_cmd(
+    sources: list[Path] = typer.Argument(..., help="Folder/file CSV atau ZIP yang sudah dikumpulkan (Lokal & Colab Drive)."),
+    max_domains: int = typer.Option(300, "--max-domains", help="Maksimal jumlah domain unik yang diperkaya OSINT-nya."),
+    concurrency: int = typer.Option(40, "--concurrency"),
+    generate_report_dir: Optional[Path] = typer.Option(Path("data/reports"), "--report-out", help="Langsung generate Dossier & Abuse Reports setelah selesai."),
+    data_dir: Path = typer.Option(Path("data"), "--data-dir"),
+) -> None:
+    """Impor CSV/ZIP hasil crawling sebelumnya, perkaya OSINT pasif (tracker, rel bayar, tema, cert, RDAP), klasterkan, dan buat dossier."""
+    settings = _build_settings(data_dir=data_dir)
+    storage = PatroliStorage(settings.db_path)
+    try:
+        res = asyncio.run(
+            enrich_existing_exports(settings, storage, sources, max_domains=max_domains, concurrency=concurrency)
+        )
+        cl = res["clusters"]
+        console.print(
+            f"[bold green]OSINT Enrichment & Klastering Selesai![/bold green]\n"
+            f"- Domain unik di sumber : {res['unique_domains_found_in_sources']:,}\n"
+            f"- Diproses              : {res['processed_domains']:,} (Live={res['enriched_live']}, Offline/RDAP={res['offline_rdap_only']})\n"
+            f"- Klaster terbentuk     : {cl['clusters_total']} ({cl['multi_domain_clusters']} klaster multi-domain)"
+        )
+        if generate_report_dir is not None:
+            rep = generate_hackathon_reports(storage, generate_report_dir, rebuild_clusters=False)
+            console.print(f"[cyan]Dossier & Abuse Report dibuat di:[/cyan] {rep['output_dir']}")
+    finally:
+        storage.close()
 
 
 @app.command()

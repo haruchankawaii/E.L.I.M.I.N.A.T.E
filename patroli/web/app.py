@@ -13,9 +13,11 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from patroli.clustering import build_clusters
 from patroli.config import Settings
 from patroli.engine import PatrolOrchestrator
 from patroli.models import ReviewStatus
+from patroli.reporting import generate_hackathon_reports
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -219,6 +221,32 @@ def create_app(
         if not full_path.is_relative_to(cfg.zips_dir.resolve()) or not full_path.exists():
             raise HTTPException(status_code=404, detail="ZIP file missing on disk")
         return FileResponse(full_path, media_type="application/zip", filename=safe_name)
+
+    @app.get("/api/clusters")
+    async def list_clusters(
+        limit: int = Query(default=50, ge=1, le=500),
+        min_domains: int = Query(default=1, ge=1, le=100),
+    ) -> dict[str, Any]:
+        items = engine.storage.list_clusters(limit=limit, min_domains=min_domains)
+        return {"count": len(items), "clusters": items}
+
+    @app.post("/api/clusters/rebuild")
+    async def rebuild_clusters() -> dict[str, Any]:
+        res = await asyncio.to_thread(build_clusters, engine.storage)
+        await engine.publish_event("clusters_rebuilt", {"clusters_total": res["clusters_total"], "multi_domain": res["multi_domain_clusters"]})
+        return res
+
+    @app.post("/api/reports/generate")
+    async def generate_reports_endpoint() -> dict[str, Any]:
+        out_dir = cfg.data_dir / "reports"
+        res = await asyncio.to_thread(generate_hackathon_reports, engine.storage, out_dir)
+        await engine.publish_event("reports_generated", {"output_dir": res["output_dir"], "clusters": res["clusters_reported"]})
+        return res
+
+    @app.get("/api/takedowns")
+    async def list_takedowns(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        checks = engine.storage.list_takedown_checks(limit=limit)
+        return {"count": len(checks), "checks": checks}
 
     @app.get("/api/export/stream")
     async def stream_export(

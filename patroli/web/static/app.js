@@ -257,6 +257,33 @@
     }
   }
 
+  async function loadClusters() {
+    const data = await api("/api/clusters?limit=25&min_domains=2");
+    const list = $("clustersList");
+    list.replaceChildren();
+    const clusters = data.clusters || [];
+    if (!clusters.length) {
+      list.appendChild(
+        el("div", {
+          className: "empty-cell",
+          text: 'Belum ada klaster multi-domain. Klik "Cluster" untuk mengorelasikan temuan.',
+        })
+      );
+      return;
+    }
+    for (const c of clusters) {
+      const piv = (c.shared_pivots || []).slice(0, 2).join(", ") || "-";
+      const row = el("div", { className: "batch-item" }, [
+        el("div", {}, [
+          el("div", { className: "batch-name", text: `${c.cluster_id} • ${c.domain_count} domain (${c.primary_category})` }),
+          el("div", { className: "batch-meta", text: `Pivot: ${piv}` }),
+        ]),
+        el("span", { className: "badge badge-amber", text: `${c.finding_count} URL` }),
+      ]);
+      list.appendChild(row);
+    }
+  }
+
   async function openDetailModal(findingId) {
     const item = await api(`/api/findings/${findingId}`);
     state.selectedFinding = item;
@@ -287,20 +314,36 @@
     const grid = el("div", { className: "detail-grid" }, [
       el("div", { className: "detail-box" }, [
         el("h3", { text: "URL & Metadata" }),
+        el("div", { className: "detail-kv", text: `Cluster: ${item.cluster_id || "-"}` }),
         el("div", { className: "detail-kv", text: `URL: ${item.url}` }),
         el("div", { className: "detail-kv", text: `Final: ${item.final_url}` }),
         el("div", { className: "detail-kv", text: `Title: ${item.title || "-"}` }),
-        el("div", { className: "detail-kv", text: `Via: ${item.discovered_via}` }),
+        el("div", { className: "detail-kv", text: `HTML SHA-256: ${item.html_sha256 ? item.html_sha256.slice(0, 24) + "..." : "-"}` }),
       ]),
       el("div", { className: "detail-box" }, [
-        el("h3", { text: "Infrastruktur & Dual-DNS" }),
+        el("h3", { text: "Infrastruktur, DNS & RDAP" }),
         el("div", { className: "detail-kv", text: `ISP Status: ${item.isp_status} ${item.isp_block_reason ? "(" + item.isp_block_reason + ")" : ""}` }),
-        el("div", { className: "detail-kv", text: `Resolved IP: ${item.resolved_ip || "-"}` }),
-        el("div", { className: "detail-kv", text: `Favicon Hash: ${item.favicon_hash || "-"}` }),
-        el("div", { className: "detail-kv", text: `TLS SANs: ${item.tls_sans_count || 0} • CSV Batch: ${item.csv_batch_id || "pending"}` }),
+        el("div", { className: "detail-kv", text: `IP / ASN: ${item.resolved_ip || "-"} • ${item.asn_org || "-"}` }),
+        el("div", { className: "detail-kv", text: `Registrar: ${item.registrar || "-"} (${item.registrar_abuse_email || "-"})` }),
+        el("div", { className: "detail-kv", text: `NS: ${(item.ns_records || []).join(", ") || "-"}` }),
+        el("div", { className: "detail-kv", text: `Tema / Cert: ${item.theme_engine || "-"} (${item.theme_hash || "-"}) • Cert ${(item.cert_sha256 || "-").slice(0, 12)}` }),
       ]),
     ]);
     body.appendChild(grid);
+
+    const osintBox = el("div", { className: "detail-grid" }, [
+      el("div", { className: "detail-box" }, [
+        el("h3", { text: "Rel Pembayaran & Kontak Publik" }),
+        el("div", { className: "detail-kv", text: `Payment Rails: ${(item.payment_rails || []).join(", ") || "-"}` }),
+        el("div", { className: "detail-kv", text: `Kontak Publik: ${(item.public_contacts || []).join(", ") || "-"}` }),
+      ]),
+      el("div", { className: "detail-box" }, [
+        el("h3", { text: "Jejak Iklan & Tracker" }),
+        el("div", { className: "detail-kv", text: `Trackers: ${(item.trackers || []).join(", ") || "-"}` }),
+        el("div", { className: "detail-kv", text: `Ad Trails: ${(item.ad_trails || []).join(", ") || "-"}` }),
+      ]),
+    ]);
+    body.appendChild(osintBox);
 
     if (item.cloaking_detected) {
       body.appendChild(
@@ -470,6 +513,23 @@
       } catch (e) { addLog(`Flush ZIP error: ${e.message}`); }
     });
 
+    $("btnRebuildClusters").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/clusters/rebuild", { method: "POST" });
+        addLog(`Klaster dibangun: ${res.clusters_total} klaster (${res.multi_domain_clusters} multi-domain)`, "csv");
+        await loadClusters();
+        await loadFindings(false);
+      } catch (e) { addLog(`Cluster error: ${e.message}`); }
+    });
+
+    $("btnGenReports").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/reports/generate", { method: "POST" });
+        addLog(`Dossier & Abuse Report selesai (${res.clusters_reported} klaster) -> ${res.output_dir}`, "csv");
+        await loadClusters();
+      } catch (e) { addLog(`Report error: ${e.message}`); }
+    });
+
     $("btnInjectSeeds").addEventListener("click", async () => {
       const raw = $("seedInput").value.trim();
       const urls = raw.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
@@ -544,7 +604,7 @@
       const snap = await api("/api/status");
       renderStats(snap);
     } catch (_) {}
-    await Promise.all([loadFindings(false).catch(() => {}), loadBatches().catch(() => {}), loadZips().catch(() => {})]);
+    await Promise.all([loadFindings(false).catch(() => {}), loadBatches().catch(() => {}), loadZips().catch(() => {}), loadClusters().catch(() => {})]);
     connectSSE();
   }
 

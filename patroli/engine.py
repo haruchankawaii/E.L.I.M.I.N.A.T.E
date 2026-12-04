@@ -21,7 +21,13 @@ from patroli.discovery.spider import (
 from patroli.dns_resolver import DualDNSResolver
 from patroli.exporter import BatchCSVExporter
 from patroli.models import CrawlTask, ISPStatus, Verdict, utc_now_iso
-from patroli.security import belongs_to_partition, is_gov_or_edu_id, normalize_url, url_hash
+from patroli.osint import (
+    PassiveOSINTClient,
+    extract_page_osint,
+    fetch_tls_cert_details,
+    sha256_bytes,
+)
+from patroli.security import belongs_to_partition, extract_registered_domain, is_gov_or_edu_id, normalize_url, url_hash
 from patroli.storage import PatroliStorage
 from patroli.vision import VisionVerifier
 
@@ -40,6 +46,7 @@ class PatrolOrchestrator:
         self.browser_crawler = BrowserStageCrawler(settings)
         self.detector = StrictDetector()
         self.vision = VisionVerifier(settings)
+        self.osint_client = PassiveOSINTClient(settings.doh_endpoint)
         self.exporter = BatchCSVExporter(settings, self.storage)
         self.ct_poller = DirectCTLogPoller(
             settings=settings,
@@ -129,6 +136,7 @@ class PatrolOrchestrator:
         self._started_at_utc = utc_now_iso()
         await self.dns.start()
         await self.http_crawler.start()
+        await self.osint_client.start()
 
         # Import cross-machine dedup URLs from Drive / external CSV+ZIP folder on startup
         dedup_dirs = []
@@ -191,6 +199,7 @@ class PatrolOrchestrator:
         self._worker_tasks.clear()
         await self.http_crawler.close()
         await self.browser_crawler.close()
+        await self.osint_client.close()
         await self.dns.close()
         if self.settings.drive_sync_dir is not None:
             try:
@@ -330,18 +339,43 @@ class PatrolOrchestrator:
         saved_finding: dict[str, Any] | None = None
 
         if is_suspicious or task.force_browser:
-            final_host = (urlsplit(fetch_res.final_url or task.url).hostname or host).lower()
-            # Infrastructure enrichment (TLS SANs + Favicon hash) only on suspicious/verified sites
-            tls_sans, fav_hash = await asyncio.gather(
-                self.http_crawler.fetch_tls_sans(final_host, fetch_res.resolved_ip),
-                self.http_crawler.fetch_favicon_hash(fetch_res.final_url or task.url),
-            )
+            final_u = fetch_res.final_url or task.url
+            final_host = (urlsplit(final_u).hostname or host).lower()
+            final_reg = extract_registered_domain(final_host)
+            resolved_ip = fetch_res.resolved_ip or dns_res.primary_ip
+
+            # Passive OSINT extraction from public HTML (trackers, ad trails, payment rails, contacts, theme, SHA-256)
+            osint = extract_page_osint(final_u, fetch_res.html, fetch_res.headers)
+
+            # Infrastructure enrichment (TLS cert details + Favicon hash + DNS NS/MX & RDAP for verified findings)
+            if detection.verdict == Verdict.VERIFIED_ILLEGAL:
+                cert_info, fav_hash, ns_mx, rdap_info = await asyncio.gather(
+                    fetch_tls_cert_details(final_host, resolved_ip),
+                    self.http_crawler.fetch_favicon_hash(final_u),
+                    self.osint_client.enumerate_ns_mx(final_reg),
+                    self.osint_client.lookup_rdap(final_reg, resolved_ip),
+                )
+                osint.ns_records, osint.mx_records = ns_mx
+                osint.registrar = rdap_info.registrar
+                osint.registrar_abuse_email = rdap_info.registrar_abuse_email
+                osint.asn_org = rdap_info.asn_org
+                osint.hosting_abuse_email = rdap_info.hosting_abuse_email
+            else:
+                cert_info, fav_hash = await asyncio.gather(
+                    fetch_tls_cert_details(final_host, resolved_ip),
+                    self.http_crawler.fetch_favicon_hash(final_u),
+                )
+
+            tls_sans = cert_info.sans
+            osint.cert_sha256 = cert_info.cert_sha256
+            osint.cert_issuer = cert_info.issuer_cn
+            osint.tls_sans = tls_sans
             fetch_res.tls_sans = tls_sans
             fetch_res.favicon_hash = fav_hash
 
             finding_id, newly_verified = self.storage.upsert_finding(
                 url=task.url,
-                final_url=fetch_res.final_url or task.url,
+                final_url=final_u,
                 domain=host,
                 detection=detection,
                 isp_status=dns_res.isp_status,
@@ -351,10 +385,11 @@ class PatrolOrchestrator:
                 parent_url=task.parent_url,
                 title=fetch_res.title,
                 http_status=fetch_res.status_code,
-                resolved_ip=fetch_res.resolved_ip or dns_res.primary_ip,
+                resolved_ip=resolved_ip,
                 favicon_hash=fav_hash,
                 tls_sans_count=len(tls_sans),
                 stage2_done=False,
+                osint=osint,
             )
             saved_finding = self.storage.get_finding(finding_id)
 
@@ -489,9 +524,18 @@ class PatrolOrchestrator:
                     is_stage2_rendered=True,
                 )
 
+        # Re-extract OSINT on JS-rendered DOM + compute reproducible screenshot SHA-256
+        final_u2 = browser_res.final_url or url
+        osint2 = extract_page_osint(final_u2, browser_res.html)
+        shot_sha256: str | None = None
+        if browser_res.screenshot_path:
+            shot_file = self.settings.screenshots_dir / browser_res.screenshot_path
+            if shot_file.exists():
+                shot_sha256 = sha256_bytes(shot_file.read_bytes())
+
         finding_id, newly_verified = self.storage.upsert_finding(
             url=url,
-            final_url=browser_res.final_url or url,
+            final_url=final_u2,
             domain=host,
             detection=detection,
             isp_status=dns_res.isp_status,
@@ -505,6 +549,7 @@ class PatrolOrchestrator:
             favicon_hash=item.get("favicon_hash"),
             tls_sans_count=item.get("tls_sans_count", 0),
             screenshot_path=browser_res.screenshot_path,
+            screenshot_sha256=shot_sha256,
             vision_verdict=(
                 f"{vision_res.provider}:{'illegal' if vision_res.is_illegal else 'benign'}({vision_res.confidence:.2f})"
                 if vision_res and vision_res.is_illegal is not None
@@ -512,6 +557,7 @@ class PatrolOrchestrator:
             ),
             vision_notes=vision_res.notes if vision_res else None,
             stage2_done=True,
+            osint=osint2,
         )
 
         if newly_verified:
@@ -586,6 +632,7 @@ class PatrolOrchestrator:
             raise ValueError(f"Invalid or unsafe URL: {raw_url}")
         await self.dns.start()
         await self.http_crawler.start()
+        await self.osint_client.start()
 
         host = (urlsplit(norm).hostname or "").lower()
         fetch_res, dns_res = await self.http_crawler.fetch(norm, run_dual_persona_probe=True)
@@ -682,7 +729,9 @@ class PatrolOrchestrator:
         )
         if bres.error or not bres.screenshot_path:
             return {"error": bres.error or "screenshot_failed", "finding": finding}
-        self.storage.update_screenshot(finding_id, bres.screenshot_path)
+        shot_file = self.settings.screenshots_dir / bres.screenshot_path
+        shot_sha = sha256_bytes(shot_file.read_bytes()) if shot_file.exists() else None
+        self.storage.update_screenshot(finding_id, bres.screenshot_path, screenshot_sha256=shot_sha)
         updated = self.storage.get_finding(finding_id)
         if updated:
             await self.publish_event("finding_updated", updated)
