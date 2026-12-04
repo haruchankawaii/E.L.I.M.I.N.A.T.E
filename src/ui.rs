@@ -1130,7 +1130,10 @@ fn column_label(ui: &mut Ui, width: f32, value: &str, color: Color32) -> egui::R
     ui.allocate_ui_with_layout(
         vec2(width, 24.0),
         Layout::left_to_right(Align::Center),
-        |ui| ui.add(Label::new(RichText::new(value).color(color).size(12.5)).truncate()),
+        |ui| {
+            ui.set_width(width);
+            ui.add(Label::new(RichText::new(value).color(color).size(12.5)).truncate())
+        },
     )
     .inner
 }
