@@ -203,8 +203,28 @@ def test_deterministic_partitioning_zero_overlap() -> None:
 
 
 def test_colab_notebook_is_valid_ipynb() -> None:
-    nb_path = Path(__file__).resolve().parent.parent / "Patroli_Crawler_Colab.ipynb"
+    root = Path(__file__).resolve().parent.parent
+    nb_path = root / "Patroli_Crawler_Colab.ipynb"
     assert nb_path.exists()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     assert len(nb["cells"]) >= 5
+
+    # Verify all 3 pre-configured Full Colab parallel worker clones have distinct worker names & 0/3..2/3 partitions
+    expected = [(1, "colab1", "0/3"), (2, "colab2", "1/3"), (3, "colab3", "2/3")]
+    for num, wname, part in expected:
+        p = root / "colab" / f"Patroli_Colab_Worker{num}.ipynb"
+        assert p.exists()
+        wnb = json.loads(p.read_text(encoding="utf-8"))
+        assert wnb["nbformat"] == 4
+        cfg_src = "".join(wnb["cells"][1]["source"])
+        assert f'WORKER_NAME = "{wname}"' in cfg_src
+        assert f'PARTITION = "{part}"' in cfg_src
+
+    # Verify 3-way partitioning is 100% disjoint with full coverage
+    domains = [f"judol-test-{i}.xyz" for i in range(900)]
+    s0 = {d for d in domains if belongs_to_partition(d, 0, 3)}
+    s1 = {d for d in domains if belongs_to_partition(d, 1, 3)}
+    s2 = {d for d in domains if belongs_to_partition(d, 2, 3)}
+    assert s0.isdisjoint(s1) and s0.isdisjoint(s2) and s1.isdisjoint(s2)
+    assert len(s0 | s1 | s2) == 900

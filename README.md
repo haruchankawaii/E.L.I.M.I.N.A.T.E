@@ -225,7 +225,21 @@ PATROLI_OLLAMA_MODEL=llava
 
 ---
 
-## Menjalankan di Google Colab (Auto-Drive Sync + Auto-ZIP 50 CSV + Anti-Duplikat dengan Lokal)
+## Menjalankan di Google Colab (Auto-Drive Sync + Auto-ZIP 50 CSV + Anti-Duplikat)
+
+### Mode Full Colab 3-Worker Paralel (Tanpa PC Lokal — 3x Kecepatan, 0% Duplikat)
+
+Cukup buka **3 link di bawah ini pada 3 tab berbeda**, pastikan **Runtime → CPU**, lalu klik **Runtime → Run all** (tidak perlu mengubah konfigurasi apa pun):
+
+| Worker | Partisi | File | Buka di Google Colab |
+| :--- | :--- | :--- | :--- |
+| **Worker 1 (`colab1`)** | `0/3` | `colab/Patroli_Colab_Worker1.ipynb` | [![Open Worker 1](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/colab/Patroli_Colab_Worker1.ipynb) |
+| **Worker 2 (`colab2`)** | `1/3` | `colab/Patroli_Colab_Worker2.ipynb` | [![Open Worker 2](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/colab/Patroli_Colab_Worker2.ipynb) |
+| **Worker 3 (`colab3`)** | `2/3` | `colab/Patroli_Colab_Worker3.ipynb` | [![Open Worker 3](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/colab/Patroli_Colab_Worker3.ipynb) |
+
+Ketiganya aman menyimpan ke folder Google Drive yang sama (`/content/drive/MyDrive/PatroliCrawler/`) tanpa bentrok file maupun duplikat domain.
+
+### Mode 1 Notebook / Gabung dengan PC Lokal
 
 Klik tombol **Open In Colab** di bagian paling atas README ini (atau buka langsung [Patroli_Crawler_Colab.ipynb](https://colab.research.google.com/github/haruchankawaii/E.L.I.M.I.N.A.T.E/blob/patroli-crawler/Patroli_Crawler_Colab.ipynb)):
 
